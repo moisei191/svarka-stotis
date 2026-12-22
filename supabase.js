@@ -1,8 +1,6 @@
 // ============================================================
 // Адаптер Supabase: общая база данных вместо localStorage.
-// Подставь ключи в переменные окружения Vercel:
-//   SUPABASE_URL, SUPABASE_ANON_KEY
-// или временно ниже (для теста), см. TODO.
+// Ключи заданы в index.html (window.SUPABASE_URL / SUPABASE_ANON_KEY).
 // ============================================================
 (function () {
   const URL = window.SUPABASE_URL || '';
@@ -21,12 +19,12 @@
   }
   function enabled() { return !!cfg(); }
 
+  const H = (c) => ({ apikey: c.key, Authorization: 'Bearer ' + c.key });
+
   async function readState() {
     const c = cfg();
     if (!c) return null;
-    const res = await fetchT(c.url + '/rest/v1/app_state?key=eq.state&select=value', {
-      headers: { apikey: c.key, Authorization: 'Bearer ' + c.key }
-    });
+    const res = await fetchT(c.url + '/rest/v1/app_state?key=eq.state&select=value', { headers: H(c) });
     if (!res.ok) throw new Error('Supabase read: ' + res.status);
     const rows = await res.json();
     if (!rows.length) return null;
@@ -36,38 +34,88 @@
   async function writeState(value) {
     const c = cfg();
     if (!c) return null;
-    const res = await fetchT(c.url + '/rest/v1/app_state?key=eq.state', {
-      method: 'PATCH',
-      headers: {
-        apikey: c.key,
-        Authorization: 'Bearer ' + c.key,
-        'Content-Type': 'application/json',
-        Prefer: 'return=minimal'
-      },
-      body: JSON.stringify({ value })
-    });
-    if (res.status === 204) return true;
-
-    const ins = await fetchT(c.url + '/rest/v1/app_state', {
+    // UPSERT: надёжно создаёт строку, если её ещё нет, и обновляет существующую.
+    // (PATCH по несуществующей строке возвращает 204, но ничего не пишет!)
+    const res = await fetchT(c.url + '/rest/v1/app_state?on_conflict=key', {
       method: 'POST',
-      headers: {
-        apikey: c.key,
-        Authorization: 'Bearer ' + c.key,
-        'Content-Type': 'application/json',
-        Prefer: 'return=minimal'
-      },
+      headers: { ...H(c), 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
       body: JSON.stringify({ key: 'state', value })
     });
-    if (!ins.ok && ins.status !== 409) throw new Error('Supabase write: ' + ins.status);
+    if (!res.ok) throw new Error('Supabase write: ' + res.status);
     return true;
+  }
+
+  // ---------- умное слияние состояний ----------
+  // base   — состояние, каким мы его последний раз видели в общей базе
+  // local  — наши текущие данные
+  // remote — свежие данные из общей базы
+  function itemKey(x) {
+    return (x && typeof x === 'object' && x.id !== undefined) ? String(x.id) : JSON.stringify(x);
+  }
+  function mergeArray(baseArr, localArr, remoteArr) {
+    baseArr = baseArr || []; localArr = localArr || []; remoteArr = remoteArr || [];
+    const baseMap = new Map(baseArr.map(x => [itemKey(x), x]));
+    const localMap = new Map(localArr.map(x => [itemKey(x), x]));
+    const out = new Map(remoteArr.map(x => [itemKey(x), x]));
+    // удаления, сделанные локально
+    for (const k of baseMap.keys()) if (!localMap.has(k)) out.delete(k);
+    // добавления и изменения, сделанные локально
+    for (const [k, v] of localMap) {
+      if (!baseMap.has(k) || JSON.stringify(baseMap.get(k)) !== JSON.stringify(v)) out.set(k, v);
+    }
+    return [...out.values()];
+  }
+  function mergeObject(baseObj, localObj, remoteObj) {
+    baseObj = baseObj || {}; localObj = localObj || {}; remoteObj = remoteObj || {};
+    const out = { ...remoteObj };
+    for (const k of Object.keys(baseObj)) if (!(k in localObj)) delete out[k];
+    for (const k of Object.keys(localObj)) {
+      if (!(k in baseObj) || JSON.stringify(baseObj[k]) !== JSON.stringify(localObj[k])) out[k] = localObj[k];
+    }
+    return out;
+  }
+  function mergeStates(base, local, remote) {
+    if (!remote) return local;
+    if (!base) return { ...remote, ...local };
+    const out = {};
+    const keys = new Set([...Object.keys(base || {}), ...Object.keys(local || {}), ...Object.keys(remote || {})]);
+    for (const k of keys) {
+      if (k === 'session') continue; // сессия — только локальная
+      const b = base[k], l = local[k], r = remote[k];
+      if (Array.isArray(l) || Array.isArray(b) || Array.isArray(r)) {
+        out[k] = mergeArray(Array.isArray(b) ? b : [], Array.isArray(l) ? l : [], Array.isArray(r) ? r : []);
+      } else if (l && typeof l === 'object') {
+        out[k] = mergeObject(b || {}, l, r || {});
+      } else if (b === undefined || JSON.stringify(b) !== JSON.stringify(l)) {
+        out[k] = l;                       // локальное изменение
+      } else {
+        out[k] = (r !== undefined ? r : l); // чужие изменения
+      }
+    }
+    return out;
+  }
+
+  // Простое «умное» слияние: сохраняем свежие данные других устройств,
+  // а свои (локальные) изменения/удаления — тоже применяем.
+  // merged(remote, local) возвращает итоговое состояние.
+  async function mergeWrite(local, mergedFn) {
+    const c = cfg();
+    if (!c) return null;
+    try {
+      const remote = await readState();
+      const result = remote ? mergedFn(remote, local) : local;
+      await writeState(result);
+      return result;
+    } catch (e) {
+      await writeState(local);
+      return local;
+    }
   }
 
   async function listAnswers() {
     const c = cfg();
     if (!c) return [];
-    const res = await fetchT(c.url + '/rest/v1/exam_answers?select=*&order=created_at.desc', {
-      headers: { apikey: c.key, Authorization: 'Bearer ' + c.key }
-    });
+    const res = await fetchT(c.url + '/rest/v1/exam_answers?select=*&order=created_at.desc', { headers: H(c) });
     if (!res.ok) return [];
     return await res.json();
   }
@@ -76,17 +124,12 @@
     if (!c) return null;
     const res = await fetchT(c.url + '/rest/v1/exam_answers', {
       method: 'POST',
-      headers: {
-        apikey: c.key,
-        Authorization: 'Bearer ' + c.key,
-        'Content-Type': 'application/json',
-        Prefer: 'return=representation'
-      },
+      headers: { ...H(c), 'Content-Type': 'application/json', Prefer: 'return=representation' },
       body: JSON.stringify(a)
     });
     if (!res.ok) throw new Error('Supabase answer insert: ' + res.status);
     return await res.json();
   }
 
-  window.SupabaseAdapter = { enabled, readState, writeState, listAnswers, insertAnswer };
+  window.SupabaseAdapter = { enabled, readState, writeState, mergeWrite, mergeStates, listAnswers, insertAnswer };
 })();

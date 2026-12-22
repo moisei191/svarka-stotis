@@ -6,6 +6,7 @@
 'use strict';
 
 const LS_KEY = 'stotis_app';
+const LS_SESSION = 'stotis_session';
 
 /* ---------- tiny helpers ---------- */
 const $ = (s) => document.querySelector(s);
@@ -144,32 +145,128 @@ function migrate() {
 function load() {
   try {
     const raw = localStorage.getItem(LS_KEY);
-    if (raw) { state = JSON.parse(raw); migrate(); return; }
+    if (raw) { state = JSON.parse(raw); migrate(); }
   } catch (e) { /* ignore */ }
-  state = seed();
+  if (!state) state = seed();
+  // Сессия — только на этом устройстве (не общая): каждый входит сам
+  let sess = null;
+  try { sess = localStorage.getItem(LS_SESSION); } catch (e) {}
+  if (!sess && state.session) { sess = state.session; try { localStorage.setItem(LS_SESSION, sess); } catch (e) {} }
+  state.session = sess || null;
 }
+
+function saveSessionLocal() {
+  try {
+    if (state.session) localStorage.setItem(LS_SESSION, state.session);
+    else localStorage.removeItem(LS_SESSION);
+  } catch (e) {}
+}
+
+let sharedBase = null;        // состояние общей базы, каким мы его видели в последний раз
+let sharedSaveTimer = null;   // дебаунс записи
 
 function save() {
   try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) { toast('Не удалось сохранить данные', 'err'); }
-  // Если Supabase настроен — пишем в общую базу (не блокируя интерфейс)
-  if (window.SupabaseAdapter && window.SupabaseAdapter.enabled()) {
-    window.SupabaseAdapter.writeState(state).catch((e) => { if (e && e.message) console.error('Supabase save:', e.message); });
-  }
+  saveSessionLocal();
+  if (window.SupabaseAdapter && window.SupabaseAdapter.enabled()) scheduleSharedSave();
 }
 
-// Асинхронная загрузка общей базы поверх локального кеша
-async function loadShared() {
-  if (!window.SupabaseAdapter || !window.SupabaseAdapter.enabled()) return false;
+// Запись в общую базу с объединением изменений (чтобы не затереть чужие данные)
+function scheduleSharedSave() {
+  clearTimeout(sharedSaveTimer);
+  sharedSaveTimer = setTimeout(pushShared, 700);
+}
+
+// Немедленная отправка (для критичных данных: ответы экзамена, оценки)
+function flushShared() {
+  clearTimeout(sharedSaveTimer);
+  return pushShared().catch(() => {});
+}
+
+async function pushShared() {
+  const A = window.SupabaseAdapter;
+  if (!A || !A.enabled()) return;
   try {
-    const remote = await window.SupabaseAdapter.readState();
-    if (remote && typeof remote === 'object') {
-      state = remote;
+    const snapshot = JSON.parse(JSON.stringify(state));
+    delete snapshot.session;
+    const remote = await A.readState();
+    const merged = A.mergeStates(sharedBase, snapshot, remote);
+    await A.writeState(merged);
+    sharedBase = JSON.parse(JSON.stringify(merged));
+    // подтянуть объединённое состояние и к себе (сессию не трогаем)
+    const sess = state.session;
+    state = JSON.parse(JSON.stringify(merged));
+    migrate();
+    state.session = sess;
+    try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
+  } catch (e) { if (e && e.message) console.error('Supabase save:', e.message); }
+}
+
+// Периодическая синхронизация: свежие данные преподавателя/студентов
+let sharedPollTimer = null;
+function startSharedPolling() {
+  if (sharedPollTimer) return;
+  sharedPollTimer = setInterval(async () => {
+    if (document.hidden) return;
+    await pullShared();
+  }, 12000);
+}
+
+async function pullShared() {
+  const A = window.SupabaseAdapter;
+  if (!A || !A.enabled()) return;
+  try {
+    const remote = await A.readState();
+    if (!remote) return;
+    const mySnapshot = JSON.parse(JSON.stringify(state));
+    delete mySnapshot.session;
+    const merged = A.mergeStates(sharedBase, mySnapshot, remote);
+    const changed = JSON.stringify(merged) !== JSON.stringify(mySnapshot);
+    sharedBase = JSON.parse(JSON.stringify(remote));
+    if (changed) {
+      const sess = state.session;
+      state = JSON.parse(JSON.stringify(merged));
       migrate();
-      localStorage.setItem(LS_KEY, JSON.stringify(state));
-      return true;
+      state.session = sess;
+      try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
+      // не сбиваем ввод: если открыто окно или поле в фокусе — обновим экран позже
+      const ae = document.activeElement;
+      const typing = ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName || '');
+      const modalOpen = !document.getElementById('modalBg')?.hidden;
+      if (!typing && !modalOpen) { if (currentUser()) renderScreen(); else renderAuth(); }
     }
+  } catch (e) {}
+}
+
+// Асинхронная загрузка общей базы поверх локального кеша (сессию не трогаем)
+async function loadShared() {
+  const A = window.SupabaseAdapter;
+  if (!A || !A.enabled()) return null;
+  try {
+    const remote = await A.readState();
+    if (remote && typeof remote === 'object') {
+      const localSession = state.session;
+      if (sharedBase) {
+        // уже работали с базой — объединяем изменения
+        const mySnapshot = JSON.parse(JSON.stringify(state));
+        delete mySnapshot.session;
+        const merged = A.mergeStates(sharedBase, mySnapshot, remote);
+        sharedBase = JSON.parse(JSON.stringify(remote));
+        state = JSON.parse(JSON.stringify(merged));
+      } else {
+        // первое подключение этого устройства: берём общую базу как есть
+        sharedBase = JSON.parse(JSON.stringify(remote));
+        state = JSON.parse(JSON.stringify(remote));
+      }
+      migrate();
+      state.session = localSession || null; // вход — только локальный
+      try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
+      return 'ok';
+    }
+    // общей базы ещё нет — отправим текущие данные как основу
+    return 'empty';
   } catch (e) { /* остаёмся на локальном */ }
-  return false;
+  return null;
 }
 
 /* ---------- toast / fx ---------- */
@@ -2533,6 +2630,7 @@ function examSubmitAnswer() {
     ts: Date.now()
   });
   save();
+  flushShared();      // ответ студента — сразу в общую базу, без задержки
   clearExamState();   // выдача остаётся в истории для преподавателя
   toast('Ответ отправлен преподавателю', 'ok');
   sparks();
@@ -2736,6 +2834,7 @@ function setExamGrade(id, grade) {
   if (!a) return;
   a.grade = grade;
   save();
+  flushShared();
   toast(grade === null ? 'Оценка снята' : 'Оценка поставлена: ' + grade, 'ok');
   // обновить модалку, если открыта
   if (document.getElementById('modalBg') && !document.getElementById('modalBg').hidden) {
@@ -3656,13 +3755,21 @@ function init() {
 
   // Подгружаем общую базу в фоне (НЕ блокируем отрисовку) и обновляем экран после
   if (window.SupabaseAdapter && window.SupabaseAdapter.enabled()) {
-    loadShared().then((updated) => {
-      if (updated) {
+    loadShared().then((res) => {
+      if (res === 'empty') {
+        // общая база ещё пуста — сохраним в неё текущие данные
+        sharedBase = null;
+        scheduleSharedSave();
+      } else if (res === 'ok') {
         applyAccent(state.settings.accent);
         document.body.className = state.theme === 'light' ? 'light' : '';
         render();
       }
-    }).catch(() => {});
+      startSharedPolling();
+    }).catch(() => { startSharedPolling(); });
   }
+  // При уходе со страницы — дослать несохранённые данные
+  window.addEventListener('pagehide', () => { if (window.SupabaseAdapter && window.SupabaseAdapter.enabled()) flushShared(); });
+  document.addEventListener('visibilitychange', () => { if (document.hidden && window.SupabaseAdapter && window.SupabaseAdapter.enabled()) flushShared(); });
 }
 init();
