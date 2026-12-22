@@ -9,7 +9,7 @@
   // fetch с таймаутом, чтобы сеть/база не «вешали» интерфейс навсегда
   function fetchT(url, opts = {}) {
     const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 15000);
+    const t = setTimeout(() => ctrl.abort(), 6000);
     return fetch(url, { ...opts, signal: ctrl.signal }).finally(() => clearTimeout(t));
   }
 
@@ -20,14 +20,33 @@
     for (let i = 0; i < tries; i++) {
       try {
         const res = await fetchT(url, opts);
-        if (res.status >= 500 && i < tries - 1) { lastErr = new Error('HTTP ' + res.status); await sleep(300 * (i + 1)); continue; }
+        if (res.status >= 500 && i < tries - 1) { lastErr = new Error('HTTP ' + res.status); await sleep(200 * (i + 1)); continue; }
         return res;
       } catch (e) {
         lastErr = e;
-        if (i < tries - 1) await sleep(300 * (i + 1));
+        if (i < tries - 1) await sleep(200 * (i + 1));
       }
     }
     throw lastErr;
+  }
+
+  // «Хеджированный» запрос: если соединение повисает, через 1.5с запускаем
+  // параллельную попытку и берём первый успешный ответ. Сильно ускоряет
+  // загрузку при нестабильной сети.
+  async function fetchRace(url, opts = {}) {
+    const attempt = () => fetchT(url, opts).then((res) => {
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      return res;
+    });
+    return new Promise((resolve, reject) => {
+      let settled = false, errors = 0, started = 0;
+      const start = () => { started++; attempt().then((res) => { if (!settled) { settled = true; resolve(res); } })
+        .catch((e) => { errors++; if (!settled && errors >= 3) { settled = true; reject(e); } }); };
+      start();
+      const timer = setTimeout(() => { if (!settled) start(); }, 1500);
+      setTimeout(() => { if (!settled) start(); }, 3000);
+      setTimeout(() => { clearTimeout(timer); }, 8000);
+    });
   }
 
   function cfg() {
@@ -41,8 +60,7 @@
   async function readState() {
     const c = cfg();
     if (!c) return null;
-    const res = await fetchRetry(c.url + '/rest/v1/app_state?key=eq.state&select=value', { headers: H(c) });
-    if (!res.ok) throw new Error('Supabase read: ' + res.status);
+    const res = await fetchRace(c.url + '/rest/v1/app_state?key=eq.state&select=value', { headers: H(c) });
     const rows = await res.json();
     if (!rows.length) return null;
     return rows[0].value;

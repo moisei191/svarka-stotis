@@ -275,12 +275,14 @@ function startSharedPolling() {
   sharedPollTimer = setInterval(async () => {
     if (document.hidden) return;
     await pullShared();
-  }, 12000);
+  }, 8000);
 }
 
 async function pullShared() {
   const A = window.SupabaseAdapter;
   if (!A || !A.enabled()) return;
+  // Не запускаем синхронизацию, пока идёт запись (иначе перетрём свои же изменения)
+  if (sharedSaving) return;
   try {
     const remote = await A.readState();
     if (!remote) return;
@@ -299,7 +301,8 @@ async function pullShared() {
       const ae = document.activeElement;
       const typing = ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName || '');
       const modalOpen = !document.getElementById('modalBg')?.hidden;
-      if (!typing && !modalOpen) { if (currentUser()) renderScreen(); else renderAuth(); }
+      // Важно: render() перерисовывает и меню — там тоже логотип (он мог измениться)
+      if (!typing && !modalOpen) { if (currentUser()) render(); else renderAuth(); }
     }
   } catch (e) {}
 }
@@ -3890,6 +3893,12 @@ function init() {
   }
   // При уходе со страницы — дослать несохранённые данные
   window.addEventListener('pagehide', () => { if (window.SupabaseAdapter && window.SupabaseAdapter.enabled()) flushShared(); });
-  document.addEventListener('visibilitychange', () => { if (document.hidden && window.SupabaseAdapter && window.SupabaseAdapter.enabled()) flushShared(); });
+  document.addEventListener('visibilitychange', () => {
+    if (!window.SupabaseAdapter || !window.SupabaseAdapter.enabled()) return;
+    if (document.hidden) flushShared();
+    else pullShared();   // вернулись на вкладку — сразу подтянуть свежие данные
+  });
+  // При возврате фокуса на окно — тоже обновить (логотип мог поменяться на другом устройстве)
+  window.addEventListener('focus', () => { if (window.SupabaseAdapter && window.SupabaseAdapter.enabled()) pullShared(); });
 }
 init();
