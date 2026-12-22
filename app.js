@@ -804,29 +804,22 @@ function uploadBannerImage(input) {
   const reader = new FileReader();
   reader.onload = () => {
     const raw = String(reader.result || '');
-    if (raw.length > 600000) { toast('Изображение слишком большое (до 600 КБ после обработки)', 'err'); return; }
-    // для растровых — уменьшаем до ширины 1200
-    if (f.type !== 'image/svg+xml' && !raw.startsWith('data:image/svg+xml')) {
-      const img = new Image();
-      img.onload = () => {
-        const maxW = 1200;
-        let w = img.width, h = img.height;
-        if (w > maxW) { const k = maxW / w; w = Math.round(w * k); h = Math.round(h * k); }
-        const canvas = document.createElement('canvas');
-        canvas.width = w; canvas.height = h;
-        const ctx = canvas.getContext('2d');
-        ctx.drawImage(img, 0, 0, w, h);
-        const dataUrl = f.type === 'image/jpeg' ? canvas.toDataURL('image/jpeg', 0.88) : canvas.toDataURL('image/png');
-        if (dataUrl.length > 600000) { toast('Изображение слишком тяжёлое', 'err'); return; }
-        state.settings.bannerImage = dataUrl;
-        save(); flushShared(); toast('Картинка баннера обновлена', 'ok'); render();
-      };
-      img.onerror = () => toast('Не удалось прочитать изображение', 'err');
-      img.src = raw;
-    } else {
+    if (f.type === 'image/svg+xml' || raw.startsWith('data:image/svg+xml')) {
+      if (raw.length > 200000) { toast('SVG слишком большой (до 200 КБ)', 'err'); return; }
       state.settings.bannerImage = raw;
       save(); flushShared(); toast('Картинка баннера обновлена', 'ok'); render();
+      return;
     }
+    const img = new Image();
+    img.onload = () => {
+      // баннер: до 900px по ширине и не больше ~60 КБ (чтобы надёжно уходил в облако)
+      const dataUrl = compressToDataUrl(img, 900, 60000, true);
+      if (!dataUrl) { toast('Не удалось уменьшить изображение', 'err'); return; }
+      state.settings.bannerImage = dataUrl;
+      save(); flushShared(); toast('Картинка баннера обновлена', 'ok'); render();
+    };
+    img.onerror = () => toast('Не удалось прочитать изображение', 'err');
+    img.src = raw;
   };
   reader.readAsDataURL(f);
 }
@@ -3231,6 +3224,29 @@ function resetBuilderIcons() {
 }
 
 /* ---------- Логотип (загрузка/сброс) ---------- */
+// Сжать растровое изображение до нужного размера в символах (data URL).
+// Нужно, потому что большие запросы к базе периодически обрываются.
+function compressToDataUrl(img, maxDim, maxChars, preferJpeg) {
+  let dim = maxDim;
+  let quality = 0.9;
+  let dataUrl = '';
+  for (let attempt = 0; attempt < 8; attempt++) {
+    let w = img.width, h = img.height;
+    if (w > dim || h > dim) { const k = Math.min(dim / w, dim / h); w = Math.max(1, Math.round(w * k)); h = Math.max(1, Math.round(h * k)); }
+    const canvas = document.createElement('canvas');
+    canvas.width = w; canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(img, 0, 0, w, h);
+    dataUrl = preferJpeg ? canvas.toDataURL('image/jpeg', quality) : canvas.toDataURL('image/png');
+    if (dataUrl.length <= maxChars) return dataUrl;
+    // не влезает — уменьшаем размер и добавляем сжатие
+    dim = Math.max(32, Math.round(dim * 0.8));
+    quality = Math.max(0.4, quality - 0.1);
+    preferJpeg = true;
+  }
+  return dataUrl.length <= maxChars ? dataUrl : null;
+}
+
 function uploadLogo(input) {
   const f = input && input.files && input.files[0];
   if (!f) return;
@@ -3238,29 +3254,18 @@ function uploadLogo(input) {
   const reader = new FileReader();
   reader.onload = () => {
     const raw = String(reader.result || '');
-    // SVG — оставляем как есть; растровое — уменьшаем до 256px через canvas
+    // SVG — оставляем как есть; растровое — уменьшаем через canvas
     if (f.type === 'image/svg+xml' || raw.startsWith('data:image/svg+xml')) {
-      if (raw.length > 300000) { toast('SVG слишком большой (до 300 КБ)', 'err'); return; }
+      if (raw.length > 200000) { toast('SVG слишком большой (до 200 КБ)', 'err'); return; }
       state.settings.logo = raw;
       save(); flushShared(); toast('Логотип сохранён', 'ok'); render();
       return;
     }
     const img = new Image();
     img.onload = () => {
-      const max = 256;
-      let w = img.width, h = img.height;
-      if (w > max || h > max) {
-        const k = Math.min(max / w, max / h);
-        w = Math.round(w * k); h = Math.round(h * k);
-      }
-      const canvas = document.createElement('canvas');
-      canvas.width = w; canvas.height = h;
-      const ctx = canvas.getContext('2d');
-      ctx.drawImage(img, 0, 0, w, h);
-      let type = 'image/png';
-      let dataUrl = canvas.toDataURL('image/png');
-      if (f.type === 'image/jpeg') { type = 'image/jpeg'; dataUrl = canvas.toDataURL('image/jpeg', 0.9); }
-      if (dataUrl.length > 400000) { toast('Изображение слишком тяжёлое после обработки', 'err'); return; }
+      // логотип: до 128px и не больше ~30 КБ (чтобы надёжно уходил в облако)
+      const dataUrl = compressToDataUrl(img, 128, 30000, f.type === 'image/jpeg');
+      if (!dataUrl) { toast('Не удалось уменьшить изображение', 'err'); return; }
       state.settings.logo = dataUrl;
       save(); flushShared(); toast('Логотип сохранён', 'ok'); render();
     };
@@ -3273,6 +3278,29 @@ function removeLogo() {
   if (!confirm('Вернуть стандартный логотип?')) return;
   state.settings.logo = null;
   save(); flushShared(); toast('Логотип сброшен', 'ok'); render();
+}
+
+// Если в настройках сохранены большие картинки (логотип/баннер) — пересжать их,
+// чтобы они надёжно уходили в общую базу (крупные запросы там обрываются).
+function shrinkStoredImages() {
+  const tasks = [];
+  const doShrink = (key, maxDim, maxChars) => new Promise((resolve) => {
+    const cur = state.settings[key];
+    if (!cur || cur.length <= maxChars || cur.startsWith('data:image/svg+xml')) return resolve();
+    const img = new Image();
+    img.onload = () => {
+      const dataUrl = compressToDataUrl(img, maxDim, maxChars, true);
+      if (dataUrl) { state.settings[key] = dataUrl; }
+      resolve();
+    };
+    img.onerror = () => resolve();
+    img.src = cur;
+  });
+  if (state.settings.logo && state.settings.logo.length > 40000) tasks.push(doShrink('logo', 128, 30000));
+  if (state.settings.bannerImage && state.settings.bannerImage.length > 80000) tasks.push(doShrink('bannerImage', 900, 60000));
+  if (tasks.length) {
+    Promise.all(tasks).then(() => { save(); flushShared(); });
+  }
 }
 
 function screenAdmin() {
@@ -3857,6 +3885,7 @@ function init() {
         render();
       }
       startSharedPolling();
+      shrinkStoredImages();   // большие логотип/баннер → сжать и дослать в базу
     }).catch(() => { startSharedPolling(); });
   }
   // При уходе со страницы — дослать несохранённые данные

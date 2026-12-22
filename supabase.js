@@ -9,8 +9,25 @@
   // fetch с таймаутом, чтобы сеть/база не «вешали» интерфейс навсегда
   function fetchT(url, opts = {}) {
     const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 8000);
+    const t = setTimeout(() => ctrl.abort(), 15000);
     return fetch(url, { ...opts, signal: ctrl.signal }).finally(() => clearTimeout(t));
+  }
+
+  // Повтор при сетевых сбоях (соединение периодически обрывается)
+  function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+  async function fetchRetry(url, opts = {}, tries = 4) {
+    let lastErr;
+    for (let i = 0; i < tries; i++) {
+      try {
+        const res = await fetchT(url, opts);
+        if (res.status >= 500 && i < tries - 1) { lastErr = new Error('HTTP ' + res.status); await sleep(300 * (i + 1)); continue; }
+        return res;
+      } catch (e) {
+        lastErr = e;
+        if (i < tries - 1) await sleep(300 * (i + 1));
+      }
+    }
+    throw lastErr;
   }
 
   function cfg() {
@@ -24,7 +41,7 @@
   async function readState() {
     const c = cfg();
     if (!c) return null;
-    const res = await fetchT(c.url + '/rest/v1/app_state?key=eq.state&select=value', { headers: H(c) });
+    const res = await fetchRetry(c.url + '/rest/v1/app_state?key=eq.state&select=value', { headers: H(c) });
     if (!res.ok) throw new Error('Supabase read: ' + res.status);
     const rows = await res.json();
     if (!rows.length) return null;
@@ -36,11 +53,13 @@
     if (!c) return null;
     // UPSERT: надёжно создаёт строку, если её ещё нет, и обновляет существующую.
     // (PATCH по несуществующей строке возвращает 204, но ничего не пишет!)
-    const res = await fetchT(c.url + '/rest/v1/app_state?on_conflict=key', {
+    const res = await fetchRetry(c.url + '/rest/v1/app_state?on_conflict=key', {
       method: 'POST',
       headers: { ...H(c), 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
-      body: JSON.stringify({ key: 'state', value })
-    });
+      body: JSON.stringify({ key: 'state', value }),
+      // при обрыве запрос можно повторить: upsert идемпотентен
+      keepalive: false
+    }, 4);
     if (!res.ok) throw new Error('Supabase write: ' + res.status);
     return true;
   }
