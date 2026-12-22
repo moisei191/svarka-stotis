@@ -65,18 +65,44 @@
     }
     return [...out.values()];
   }
+  function isEmpty(v) { return v === undefined || v === null || v === ''; }
   function mergeObject(baseObj, localObj, remoteObj) {
     baseObj = baseObj || {}; localObj = localObj || {}; remoteObj = remoteObj || {};
     const out = { ...remoteObj };
     for (const k of Object.keys(baseObj)) if (!(k in localObj)) delete out[k];
     for (const k of Object.keys(localObj)) {
-      if (!(k in baseObj) || JSON.stringify(baseObj[k]) !== JSON.stringify(localObj[k])) out[k] = localObj[k];
+      const known = (k in baseObj);
+      if (!known || JSON.stringify(baseObj[k]) !== JSON.stringify(localObj[k])) {
+        // Ключа не было в базе сравнения — это НЕ наше осознанное изменение.
+        // Пустое локальное значение не должно затирать непустое из общей базы
+        // (иначе устройство со старым кэшем сотрёт чужой логотип/баннер).
+        if (!known && isEmpty(localObj[k]) && !isEmpty(remoteObj[k])) continue;
+        out[k] = localObj[k];
+      }
     }
     return out;
   }
   function mergeStates(base, local, remote) {
     if (!remote) return local;
-    if (!base) return { ...remote, ...local };
+    // Нет базы сравнения (первое подключение / сбой сети): объединяем осторожно —
+    // массивы как объединение, объекты по полям, пустые локальные значения не затирают чужие
+    if (!base) {
+      const out = {};
+      const keys = new Set([...Object.keys(local || {}), ...Object.keys(remote || {})]);
+      for (const k of keys) {
+        if (k === 'session') continue;
+        const l = local ? local[k] : undefined;
+        const r = remote ? remote[k] : undefined;
+        if (Array.isArray(l) || Array.isArray(r)) {
+          out[k] = mergeArray([], Array.isArray(l) ? l : [], Array.isArray(r) ? r : []);
+        } else if (l && typeof l === 'object') {
+          out[k] = mergeObject({}, l, r || {});
+        } else {
+          out[k] = (l !== undefined && l !== null && l !== '') ? l : r;
+        }
+      }
+      return out;
+    }
     const out = {};
     const keys = new Set([...Object.keys(base || {}), ...Object.keys(local || {}), ...Object.keys(remote || {})]);
     for (const k of keys) {

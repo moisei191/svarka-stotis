@@ -183,23 +183,38 @@ function flushShared() {
   return pushShared().catch(() => {});
 }
 
+let sharedSaving = false;   // идёт запись в общую базу
+let sharedDirty = false;    // за время записи появились новые локальные изменения
+
 async function pushShared() {
   const A = window.SupabaseAdapter;
   if (!A || !A.enabled()) return;
+  // Если запись уже идёт — просто попросим повторить после неё (без перезаписи состояния)
+  if (sharedSaving) { sharedDirty = true; return; }
+  sharedSaving = true;
   try {
-    const snapshot = JSON.parse(JSON.stringify(state));
-    delete snapshot.session;
-    const remote = await A.readState();
-    const merged = A.mergeStates(sharedBase, snapshot, remote);
-    await A.writeState(merged);
-    sharedBase = JSON.parse(JSON.stringify(merged));
-    // подтянуть объединённое состояние и к себе (сессию не трогаем)
-    const sess = state.session;
-    state = JSON.parse(JSON.stringify(merged));
-    migrate();
-    state.session = sess;
-    try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
+    for (;;) {
+      sharedDirty = false;
+      const snapshot = JSON.parse(JSON.stringify(state));
+      delete snapshot.session;
+      const remote = await A.readState();
+      const merged = A.mergeStates(sharedBase, snapshot, remote);
+      await A.writeState(merged);
+      sharedBase = JSON.parse(JSON.stringify(merged));
+
+      // Пока шла запись, пользователь мог что-то изменить (например, загрузить логотип).
+      // НЕ затираем такие изменения старым снимком — объединяем.
+      const current = JSON.parse(JSON.stringify(state));
+      const sess = state.session;
+      const final = A.mergeStates(snapshot, current, merged);
+      state = JSON.parse(JSON.stringify(final));
+      migrate();
+      state.session = sess;
+      try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
+      if (!sharedDirty) break;
+    }
   } catch (e) { if (e && e.message) console.error('Supabase save:', e.message); }
+  finally { sharedSaving = false; }
 }
 
 // Периодическая синхронизация: свежие данные преподавателя/студентов
@@ -242,22 +257,19 @@ async function pullShared() {
 async function loadShared() {
   const A = window.SupabaseAdapter;
   if (!A || !A.enabled()) return null;
+  // Снимок локальных данных ДО запроса: если во время загрузки пользователь
+  // что-то изменил (например, загрузил логотип) — эти изменения не потеряем.
+  const localBefore = JSON.parse(JSON.stringify(state));
+  delete localBefore.session;
   try {
     const remote = await A.readState();
     if (remote && typeof remote === 'object') {
       const localSession = state.session;
-      if (sharedBase) {
-        // уже работали с базой — объединяем изменения
-        const mySnapshot = JSON.parse(JSON.stringify(state));
-        delete mySnapshot.session;
-        const merged = A.mergeStates(sharedBase, mySnapshot, remote);
-        sharedBase = JSON.parse(JSON.stringify(remote));
-        state = JSON.parse(JSON.stringify(merged));
-      } else {
-        // первое подключение этого устройства: берём общую базу как есть
-        sharedBase = JSON.parse(JSON.stringify(remote));
-        state = JSON.parse(JSON.stringify(remote));
-      }
+      const localNow = JSON.parse(JSON.stringify(state));
+      delete localNow.session;
+      const merged = A.mergeStates(sharedBase || localBefore, localNow, remote);
+      sharedBase = JSON.parse(JSON.stringify(remote));
+      state = JSON.parse(JSON.stringify(merged));
       migrate();
       state.session = localSession || null; // вход — только локальный
       try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
@@ -754,13 +766,13 @@ function uploadBannerImage(input) {
         const dataUrl = f.type === 'image/jpeg' ? canvas.toDataURL('image/jpeg', 0.88) : canvas.toDataURL('image/png');
         if (dataUrl.length > 600000) { toast('Изображение слишком тяжёлое', 'err'); return; }
         state.settings.bannerImage = dataUrl;
-        save(); toast('Картинка баннера обновлена', 'ok'); render();
+        save(); flushShared(); toast('Картинка баннера обновлена', 'ok'); render();
       };
       img.onerror = () => toast('Не удалось прочитать изображение', 'err');
       img.src = raw;
     } else {
       state.settings.bannerImage = raw;
-      save(); toast('Картинка баннера обновлена', 'ok'); render();
+      save(); flushShared(); toast('Картинка баннера обновлена', 'ok'); render();
     }
   };
   reader.readAsDataURL(f);
@@ -768,7 +780,7 @@ function uploadBannerImage(input) {
 function removeBannerImage() {
   if (!confirm('Вернуть ежедневную смену картинок?')) return;
   state.settings.bannerImage = null;
-  save(); toast('Баннер вернётся к ежедневной смене', 'ok'); render();
+  save(); flushShared(); toast('Баннер вернётся к ежедневной смене', 'ok'); render();
 }
 // Подставить плейсхолдеры в настраиваемый текст баннера
 function bannerText(template, u) {
@@ -3168,7 +3180,7 @@ function uploadLogo(input) {
     if (f.type === 'image/svg+xml' || raw.startsWith('data:image/svg+xml')) {
       if (raw.length > 300000) { toast('SVG слишком большой (до 300 КБ)', 'err'); return; }
       state.settings.logo = raw;
-      save(); toast('Логотип обновлён', 'ok'); render();
+      save(); flushShared(); toast('Логотип сохранён', 'ok'); render();
       return;
     }
     const img = new Image();
@@ -3188,7 +3200,7 @@ function uploadLogo(input) {
       if (f.type === 'image/jpeg') { type = 'image/jpeg'; dataUrl = canvas.toDataURL('image/jpeg', 0.9); }
       if (dataUrl.length > 400000) { toast('Изображение слишком тяжёлое после обработки', 'err'); return; }
       state.settings.logo = dataUrl;
-      save(); toast('Логотип обновлён', 'ok'); render();
+      save(); flushShared(); toast('Логотип сохранён', 'ok'); render();
     };
     img.onerror = () => toast('Не удалось прочитать изображение', 'err');
     img.src = raw;
@@ -3198,7 +3210,7 @@ function uploadLogo(input) {
 function removeLogo() {
   if (!confirm('Вернуть стандартный логотип?')) return;
   state.settings.logo = null;
-  save(); toast('Логотип сброшен', 'ok'); render();
+  save(); flushShared(); toast('Логотип сброшен', 'ok'); render();
 }
 
 function screenAdmin() {
