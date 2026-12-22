@@ -201,6 +201,36 @@ function flushShared() {
 
 let sharedSaving = false;   // идёт запись в общую базу
 let sharedDirty = false;    // за время записи появились новые локальные изменения
+let lastSync = { ts: 0, ok: null, error: '', bytes: 0 };
+
+function syncInfoText() {
+  if (!lastSync.ts) return 'Общая база: синхронизация ещё не выполнялась.';
+  const d = new Date(lastSync.ts);
+  const hh = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0') + ':' + String(d.getSeconds()).padStart(2, '0');
+  if (lastSync.ok) return '✅ Запись в базу: OK · ' + hh + ' · ' + Math.round(lastSync.bytes / 1024) + ' КБ';
+  return '❌ Ошибка записи (' + hh + '): ' + lastSync.error + ' · ' + Math.round(lastSync.bytes / 1024) + ' КБ';
+}
+function updateSyncInfo() {
+  const el = document.getElementById('syncInfo');
+  if (el) el.textContent = syncInfoText();
+}
+
+// Пробная запись для диагностики
+async function testSyncWrite() {
+  const A = window.SupabaseAdapter;
+  if (!A || !A.enabled()) { toast('Общая база не настроена', 'err'); return; }
+  const snap = JSON.parse(JSON.stringify(state)); delete snap.session;
+  const bytes = JSON.stringify(snap).length;
+  try {
+    await A.writeState(snap);
+    lastSync = { ts: Date.now(), ok: true, error: '', bytes };
+    toast('Запись в базу прошла успешно (' + Math.round(bytes / 1024) + ' КБ)', 'ok');
+  } catch (e) {
+    lastSync = { ts: Date.now(), ok: false, error: e.message || String(e), bytes };
+    toast('Ошибка записи: ' + (e.message || e), 'err');
+  }
+  updateSyncInfo();
+}
 
 async function pushShared() {
   const A = window.SupabaseAdapter;
@@ -213,9 +243,11 @@ async function pushShared() {
       sharedDirty = false;
       const snapshot = JSON.parse(JSON.stringify(state));
       delete snapshot.session;
+      const bytes = JSON.stringify(snapshot).length;
       const remote = await A.readState();
       const merged = A.mergeStates(sharedBase, snapshot, remote);
       await A.writeState(merged);
+      lastSync = { ts: Date.now(), ok: true, error: '', bytes };
       rememberSharedBase(merged);
 
       // Пока шла запись, пользователь мог что-то изменить (например, загрузить логотип).
@@ -229,8 +261,11 @@ async function pushShared() {
       try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
       if (!sharedDirty) break;
     }
-  } catch (e) { if (e && e.message) console.error('Supabase save:', e.message); }
-  finally { sharedSaving = false; }
+  } catch (e) {
+    lastSync = { ts: Date.now(), ok: false, error: (e && e.message) || String(e), bytes: JSON.stringify(state).length };
+    if (e && e.message) console.error('Supabase save:', e.message);
+  }
+  finally { sharedSaving = false; updateSyncInfo(); }
 }
 
 // Периодическая синхронизация: свежие данные преподавателя/студентов
@@ -3071,6 +3106,15 @@ function screenBuilder() {
       </div>
 
       <button class="btn primary mt" onclick="saveBuilderAppearance()">💾 Сохранить вид</button>
+
+      <div class="card mt" style="background:var(--panel-2)">
+        <h4 style="margin:0 0 6px">🔄 Синхронизация с общей базой</h4>
+        <p class="small" id="syncInfo" style="margin:0 0 8px">${esc(syncInfoText())}</p>
+        <div class="row">
+          <button class="btn sm" onclick="testSyncWrite()">Проверить запись в базу</button>
+          <button class="btn ghost sm" onclick="updateSyncInfo()">Обновить статус</button>
+        </div>
+      </div>
     </div>
 
     <div class="card mb">
@@ -3518,6 +3562,9 @@ window.saveBuilderIcons = saveBuilderIcons;
 window.resetBuilderIcons = resetBuilderIcons;
 window.toggleBuilderSection = toggleBuilderSection;
 window.uploadLogo = uploadLogo;
+window.testSyncWrite = testSyncWrite;
+window.updateSyncInfo = updateSyncInfo;
+window.syncInfoText = syncInfoText;
 window.uploadBannerImage = uploadBannerImage;
 window.removeBannerImage = removeBannerImage;
 window.removeLogo = removeLogo;
