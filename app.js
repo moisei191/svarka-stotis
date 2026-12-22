@@ -148,6 +148,16 @@ function load() {
     if (raw) { state = JSON.parse(raw); migrate(); }
   } catch (e) { /* ignore */ }
   if (!state) state = seed();
+  // Встроенный в сайт логотип: если он новее того, что лежит в настройках, —
+  // применяем (так новый логотип доедет до устройства даже без связи с базой).
+  try {
+    const built = (typeof window !== 'undefined' && window.SITE_LOGO) ? window.SITE_LOGO : '';
+    const builtAt = (typeof window !== 'undefined' && window.SITE_LOGO_AT) ? window.SITE_LOGO_AT : 0;
+    if (built && builtAt > (state.settings.logoAt || 0)) {
+      state.settings.logo = built;
+      state.settings.logoAt = builtAt;
+    }
+  } catch (e) {}
   // Сессия — только на этом устройстве (не общая): каждый входит сам
   let sess = null;
   try { sess = localStorage.getItem(LS_SESSION); } catch (e) {}
@@ -752,9 +762,22 @@ function toggleTheme() {
   renderNav();
 }
 
-// Актуальный логотип (загруженный преподавателем или стандартный)
+// Встроенный в сайт логотип (window.SITE_LOGO из site-logo.js).
+// Нужен, чтобы картинка появлялась даже без связи с общей базой.
+function siteLogo() {
+  return (typeof window !== 'undefined' && window.SITE_LOGO) ? window.SITE_LOGO : '';
+}
+function siteLogoAt() {
+  return (typeof window !== 'undefined' && window.SITE_LOGO_AT) ? window.SITE_LOGO_AT : 0;
+}
+
+// Актуальный логотип (загруженный преподавателем, встроенный в сайт или стандартный)
 function logoSrc() {
-  return state.settings.logo || 'icon.svg';
+  const cur = state.settings.logo;
+  const built = siteLogo();
+  // Если встройка новее локальной картинки/сброса — показываем её
+  if (built && siteLogoAt() > (state.settings.logoAt || 0)) return built;
+  return cur || 'icon.svg';
 }
 
 // Применить акцентный цвет темы на страницу (CSS-переменные)
@@ -3285,6 +3308,7 @@ function uploadLogo(input) {
     if (f.type === 'image/svg+xml' || raw.startsWith('data:image/svg+xml')) {
       if (raw.length > 200000) { toast('SVG слишком большой (до 200 КБ)', 'err'); return; }
       state.settings.logo = raw;
+      state.settings.logoAt = Date.now();
       save(); flushShared(); toast('Логотип сохранён', 'ok'); render();
       return;
     }
@@ -3294,6 +3318,7 @@ function uploadLogo(input) {
       const dataUrl = compressToDataUrl(img, 128, 30000, f.type === 'image/jpeg');
       if (!dataUrl) { toast('Не удалось уменьшить изображение', 'err'); return; }
       state.settings.logo = dataUrl;
+      state.settings.logoAt = Date.now();
       save(); flushShared(); toast('Логотип сохранён', 'ok'); render();
     };
     img.onerror = () => toast('Не удалось прочитать изображение', 'err');
@@ -3304,6 +3329,7 @@ function uploadLogo(input) {
 function removeLogo() {
   if (!confirm('Вернуть стандартный логотип?')) return;
   state.settings.logo = null;
+  state.settings.logoAt = Date.now();   // чтобы встроенный логотип не вернулся
   save(); flushShared(); toast('Логотип сброшен', 'ok'); render();
 }
 
