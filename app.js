@@ -3869,7 +3869,21 @@ function init() {
   applyAccent(state.settings.accent);
   document.body.className = state.theme === 'light' ? 'light' : '';
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
-    navigator.serviceWorker.register('sw.js').catch(() => {});
+    navigator.serviceWorker.register('sw.js').then((reg) => {
+      // Принудительно проверяем обновление service worker (на телефонах старый
+      // service worker мог держать старую версию приложения месяцами)
+      try { reg.update(); } catch (e) {}
+      // Если новый SW встал — перезагружаем страницу один раз
+      reg.addEventListener('updatefound', () => {
+        const nw = reg.installing;
+        if (!nw) return;
+        nw.addEventListener('statechange', () => {
+          if (nw.state === 'activated' && navigator.serviceWorker.controller) {
+            location.reload();
+          }
+        });
+      });
+    }).catch(() => {});
   }
   initDnD();
   installExamGuard();

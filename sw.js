@@ -1,4 +1,4 @@
-const CACHE = 'stotis-v7';
+const CACHE = 'stotis-v8';
 const ASSETS = ['./', './index.html', './manifest.webmanifest', './icon.svg'];
 
 self.addEventListener('install', (e) => {
@@ -7,7 +7,17 @@ self.addEventListener('install', (e) => {
 
 self.addEventListener('activate', (e) => {
   e.waitUntil(
-    caches.keys().then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k)))).then(() => self.clients.claim())
+    caches.keys()
+      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then(() => self.clients.claim())
+      .then(async () => {
+        // Новая версия приложения активирована — принудительно обновляем
+        // открытые вкладки, чтобы они не остались на старом коде из кэша.
+        try {
+          const list = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+          for (const c of list) { try { await c.navigate(c.url); } catch (err) {} }
+        } catch (err) {}
+      })
   );
 });
 
