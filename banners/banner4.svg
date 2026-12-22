@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <linearGradient id="bg4" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#071b12"/>
+      <stop offset="1" stop-color="#0e2a22"/>
+    </linearGradient>
+    <radialGradient id="glow4" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#7df0b0"/>
+      <stop offset="0.4" stop-color="#22c55e"/>
+      <stop offset="1" stop-color="#0e7a3a" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="pipe" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#cfe0ec"/>
+      <stop offset="0.5" stop-color="#8fa3b5"/>
+      <stop offset="1" stop-color="#4a5a6a"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="400" fill="url(#bg4)"/>
+  <ellipse cx="600" cy="320" rx="500" ry="230" fill="url(#glow4)" opacity="0.8"/>
+  <!-- трубы -->
+  <rect x="120" y="250" width="960" height="70" rx="35" fill="url(#pipe)"/>
+  <rect x="120" y="250" width="960" height="18" rx="9" fill="#e9f4fa" opacity="0.5"/>
+  <!-- шов на трубе -->
+  <path d="M280 250 C 420 210 780 210 920 250" fill="none" stroke="#ff8a00" stroke-width="12" opacity="0.85"/>
+  <path d="M280 250 C 420 210 780 210 920 250" fill="none" stroke="#ffd166" stroke-width="4"/>
+  <!-- искры от шва -->
+  <g stroke-linecap="round">
+    <path d="M500 180 L480 120" stroke="#22c55e" stroke-width="4"/>
+    <path d="M620 150 L620 90" stroke="#ffd166" stroke-width="5"/>
+    <path d="M740 180 L780 130" stroke="#22c55e" stroke-width="4"/>
+  </g>
+  <circle cx="480" cy="120" r="4" fill="#7df0b0"/>
+  <circle cx="620" cy="90" r="5" fill="#ffe9a8"/>
+  <circle cx="780" cy="130" r="4" fill="#7df0b0"/>
+</svg>

@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">
+  <rect width="400" height="300" rx="18" fill="#1a1420"/>
+  <!-- голова сварщика -->
+  <circle cx="150" cy="120" r="48" fill="#e7b98a"/>
+  <!-- глаза под угрозой, вспышка -->
+  <circle cx="130" cy="112" r="6" fill="#222"/>
+  <circle cx="170" cy="112" r="6" fill="#222"/>
+  <!-- вспышка дуги -->
+  <g>
+    <path d="M150 60 L150 30" stroke="#ffd166" stroke-width="6" stroke-linecap="round"/>
+    <path d="M120 66 L102 48" stroke="#ffb300" stroke-width="5" stroke-linecap="round"/>
+    <path d="M180 66 L198 48" stroke="#ffb300" stroke-width="5" stroke-linecap="round"/>
+    <circle cx="150" cy="36" r="8" fill="#fff3b0"/>
+  </g>
+  <!-- перечёркнутый запрет -->
+  <circle cx="220" cy="200" r="62" fill="none" stroke="#ef4444" stroke-width="10"/>
+  <path d="M176 156 L264 244" stroke="#ef4444" stroke-width="12" stroke-linecap="round"/>
+  <!-- глаза-символ под запретом -->
+  <text x="220" y="210" font-size="40" text-anchor="middle" fill="#ef4444" font-family="Arial">❌</text>
+  <text x="22" y="272" font-size="19" font-family="Arial" fill="#e7edf4">Работа без сварочной маски</text>
+</svg>

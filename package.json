@@ -1,0 +1,10 @@
+{
+  "name": "svarka-stotis",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Сварочные технологии — образовательное PWA ГБПОУ «СТОТиС»",
+  "scripts": {
+    "dev": "node serve.js",
+    "start": "node serve.js"
+  }
+}

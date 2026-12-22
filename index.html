@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Сварочные технологии — СТОТиС</title>
+  <meta name="theme-color" content="#ff8a00" />
+  <link rel="manifest" href="manifest.webmanifest" />
+  <link rel="icon" href="icon.svg" type="image/svg+xml" />
+  <link rel="apple-touch-icon" href="icon.svg" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="shell">
+    <!-- ===== Sidebar ===== -->
+    <aside class="sidebar" id="sidebar"></aside>
+
+    <!-- ===== Main ===== -->
+    <main class="main" id="app">
+      <!-- screens injected by JS -->
+    </main>
+  </div>
+
+  <!-- Mobile bottom nav -->
+  <nav class="bottom-nav" id="bottomNav"></nav>
+
+  <!-- Toast -->
+  <div class="toast" id="toast"></div>
+
+  <!-- Modal -->
+  <div class="modal-bg" id="modalBg" hidden>
+    <div class="modal" id="modalBox"></div>
+  </div>
+
+  <!-- Spark FX -->
+  <div class="sparks" id="sparks" hidden></div>
+
+  <script>
+  // Ключи общей базы данных Supabase (заполнены).
+  window.SUPABASE_URL = "https://sjubroxjvtvsmtncxand.supabase.co";
+  window.SUPABASE_ANON_KEY = "sb_publishable_Qf74QhJbbWwCyedRTTlaoA_ywtOXu1E";
+</script>
+<script src="data.js"></script>
+<script src="dictionary.js"></script>
+<script src="gost_files.js"></script>
+<script src="exams.js"></script>
+<script src="supabase.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

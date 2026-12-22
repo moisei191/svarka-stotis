@@ -1,0 +1,25 @@
+# Секреты и локальные данные — НИКОГДА не в репозиторий
+.env
+.env.*
+.credentials.yaml
+credentials.yaml
+
+# Файлы, загруженные преподавателем локально (теперь идут в Supabase Storage)
+/uploads/
+
+# Локальная чистая папка для ручной загрузки (не нужна в Git)
+/deploy/
+
+# Служебные и временные
+node_modules/
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
+~$*.docx
+~$*.doc
+
+# Документы и черновики (не нужны на сайте)
+*.docx
+PROMPT.md
+Логотип приложения.png

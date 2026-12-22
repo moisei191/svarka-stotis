@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#0a0e16"/>
+      <stop offset="1" stop-color="#1a2432"/>
+    </linearGradient>
+    <radialGradient id="arcglow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#fff3b0"/>
+      <stop offset="0.3" stop-color="#ffcf4d"/>
+      <stop offset="0.6" stop-color="#ff8a00"/>
+      <stop offset="1" stop-color="#ff4d00" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="metal" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#e8f0f7"/>
+      <stop offset="0.5" stop-color="#8fa3b5"/>
+      <stop offset="1" stop-color="#4a5a6a"/>
+    </linearGradient>
+  </defs>
+  <rect width="1200" height="400" fill="url(#sky)"/>
+  <ellipse cx="600" cy="320" rx="520" ry="240" fill="url(#arcglow)" opacity="0.9"/>
+  <!-- искры -->
+  <g stroke-linecap="round">
+    <path d="M820 90 L900 50" stroke="#ffd166" stroke-width="5" opacity="0.9"/>
+    <path d="M920 140 L1000 120" stroke="#38bdf8" stroke-width="4" opacity="0.9"/>
+    <path d="M780 40 L840 20" stroke="#ffd166" stroke-width="4" opacity="0.8"/>
+    <path d="M320 120 L260 90" stroke="#ffd166" stroke-width="4" opacity="0.7"/>
+    <path d="M280 180 L220 170" stroke="#38bdf8" stroke-width="3" opacity="0.7"/>
+  </g>
+  <g>
+    <circle cx="900" cy="50" r="5" fill="#ffe9a8"/>
+    <circle cx="1000" cy="120" r="4" fill="#c9f4ff"/>
+    <circle cx="840" cy="20" r="4" fill="#ffe9a8"/>
+    <circle cx="260" cy="90" r="4" fill="#ffe9a8"/>
+    <circle cx="220" cy="170" r="3" fill="#c9f4ff"/>
+  </g>
+</svg>

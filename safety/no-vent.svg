@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 300">
+  <rect width="400" height="300" rx="18" fill="#1a1a14"/>
+  <!-- сварщик + дуга -->
+  <circle cx="140" cy="120" r="30" fill="#e7b98a"/>
+  <path d="M180 150 C 210 130 230 155 210 176 C 196 188 178 182 180 150 Z" fill="#ffb300"/>
+  <circle cx="200" cy="160" r="9" fill="#fff3b0"/>
+  <!-- дым (без вентиляции) -->
+  <g fill="#8fa3b5" opacity="0.7">
+    <circle cx="120" cy="70" r="18"/>
+    <circle cx="150" cy="50" r="24"/>
+    <circle cx="185" cy="62" r="20"/>
+    <circle cx="212" cy="44" r="16"/>
+    <circle cx="240" cy="60" r="22"/>
+  </g>
+  <!-- перечёркнутый вентилятор -->
+  <circle cx="300" cy="120" r="42" fill="none" stroke="#ef4444" stroke-width="8"/>
+  <path d="M270 90 L330 150" stroke="#ef4444" stroke-width="10" stroke-linecap="round"/>
+  <text x="22" y="272" font-size="19" font-family="Arial" fill="#e7edf4">Нет вентиляции (дым, газы)</text>
+</svg>

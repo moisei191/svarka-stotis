@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 400" preserveAspectRatio="xMidYMid slice">
+  <defs>
+    <linearGradient id="bg3" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1a0e08"/>
+      <stop offset="1" stop-color="#2a1a10"/>
+    </linearGradient>
+    <radialGradient id="flame" cx="0.5" cy="0.6" r="0.5">
+      <stop offset="0" stop-color="#fff7cc"/>
+      <stop offset="0.35" stop-color="#ffb300"/>
+      <stop offset="1" stop-color="#ff5a00" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect width="1200" height="400" fill="url(#bg3)"/>
+  <ellipse cx="600" cy="300" rx="460" ry="210" fill="url(#flame)" opacity="0.95"/>
+  <!-- горелка -->
+  <g transform="translate(360,300) rotate(20)">
+    <rect x="-30" y="-14" width="160" height="28" rx="12" fill="#5b6672"/>
+    <rect x="120" y="-8" width="40" height="16" rx="8" fill="#8a96a3"/>
+  </g>
+  <!-- пламя -->
+  <path d="M560 300 C 600 180 640 200 660 300 C 620 320 590 320 560 300 Z" fill="#ffb300" opacity="0.9"/>
+  <path d="M570 300 C 600 220 630 230 650 300 C 620 312 595 312 570 300 Z" fill="#fff3b0"/>
+  <!-- искры -->
+  <g stroke-linecap="round">
+    <path d="M720 220 L790 180" stroke="#ffd166" stroke-width="5"/>
+    <path d="M760 260 L840 250" stroke="#ffb300" stroke-width="4"/>
+    <path d="M700 140 L750 100" stroke="#ffd166" stroke-width="4"/>
+  </g>
+  <circle cx="790" cy="180" r="5" fill="#ffe9a8"/>
+  <circle cx="840" cy="250" r="4" fill="#ffe9a8"/>
+  <circle cx="750" cy="100" r="4" fill="#ffe9a8"/>
+</svg>
