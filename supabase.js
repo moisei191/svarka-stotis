@@ -126,8 +126,11 @@
   }
   function mergeStates(base, local, remote) {
     if (!remote) return local;
-    // Нет базы сравнения (первое подключение / сбой сети): объединяем осторожно —
-    // массивы как объединение, объекты по полям, пустые локальные значения не затирают чужие
+    // Нет базы сравнения (первое подключение устройства или сбой сети).
+    // ВАЖНО: настройки (логотип, баннер, название, тема…) — МИРОВЫЕ,
+    // их ведёт преподаватель, и они должны приходить из общей базы.
+    // Иначе устройство со старым кэшем навсегда застрянет со старой картинкой
+    // и затрёт новую обратно в базу.
     if (!base) {
       const out = {};
       const keys = new Set([...Object.keys(local || {}), ...Object.keys(remote || {})]);
@@ -137,6 +140,9 @@
         const r = remote ? remote[k] : undefined;
         if (Array.isArray(l) || Array.isArray(r)) {
           out[k] = mergeArray([], Array.isArray(l) ? l : [], Array.isArray(r) ? r : []);
+        } else if (k === 'settings') {
+          // настройки: общая база — источник истины
+          out[k] = { ...(l || {}), ...(r || {}) };
         } else if (l && typeof l === 'object') {
           out[k] = mergeObject({}, l, r || {});
         } else {
