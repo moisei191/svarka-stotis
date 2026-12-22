@@ -164,6 +164,22 @@ function saveSessionLocal() {
 
 let sharedBase = null;        // состояние общей базы, каким мы его видели в последний раз
 let sharedSaveTimer = null;   // дебаунс записи
+const LS_SHARED_BASE = 'stotis_shared_base';
+
+// База сравнения для трёхстороннего слияния: храним последнее известное
+// состояние общей базы в браузере, чтобы после перезагрузки понимать,
+// что изменили мы, а что — другие устройства.
+function loadSharedBase() {
+  try {
+    const raw = localStorage.getItem(LS_SHARED_BASE);
+    if (raw) { sharedBase = JSON.parse(raw); return; }
+  } catch (e) {}
+  sharedBase = null;
+}
+function rememberSharedBase(obj) {
+  sharedBase = JSON.parse(JSON.stringify(obj));
+  try { localStorage.setItem(LS_SHARED_BASE, JSON.stringify(sharedBase)); } catch (e) {}
+}
 
 function save() {
   try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) { toast('Не удалось сохранить данные', 'err'); }
@@ -200,7 +216,7 @@ async function pushShared() {
       const remote = await A.readState();
       const merged = A.mergeStates(sharedBase, snapshot, remote);
       await A.writeState(merged);
-      sharedBase = JSON.parse(JSON.stringify(merged));
+      rememberSharedBase(merged);
 
       // Пока шла запись, пользователь мог что-то изменить (например, загрузить логотип).
       // НЕ затираем такие изменения старым снимком — объединяем.
@@ -237,7 +253,7 @@ async function pullShared() {
     delete mySnapshot.session;
     const merged = A.mergeStates(sharedBase, mySnapshot, remote);
     const changed = JSON.stringify(merged) !== JSON.stringify(mySnapshot);
-    sharedBase = JSON.parse(JSON.stringify(remote));
+    rememberSharedBase(remote);
     if (changed) {
       const sess = state.session;
       state = JSON.parse(JSON.stringify(merged));
@@ -257,22 +273,24 @@ async function pullShared() {
 async function loadShared() {
   const A = window.SupabaseAdapter;
   if (!A || !A.enabled()) return null;
-  // Снимок локальных данных ДО запроса: если во время загрузки пользователь
-  // что-то изменил (например, загрузил логотип) — эти изменения не потеряем.
-  const localBefore = JSON.parse(JSON.stringify(state));
-  delete localBefore.session;
   try {
     const remote = await A.readState();
     if (remote && typeof remote === 'object') {
       const localSession = state.session;
+      // Берём СВЕЖИЙ локальный снимок (мог измениться, пока шёл запрос).
       const localNow = JSON.parse(JSON.stringify(state));
       delete localNow.session;
-      const merged = A.mergeStates(sharedBase || localBefore, localNow, remote);
-      sharedBase = JSON.parse(JSON.stringify(remote));
+      // sharedBase — состояние общей базы, каким мы его видели раньше.
+      // При первом входе это null → слияние «осторожное»: локальные непустые
+      // значения (логотип, баннер) не теряются, даже если в базе их ещё нет.
+      const merged = A.mergeStates(sharedBase, localNow, remote);
+      rememberSharedBase(remote);
       state = JSON.parse(JSON.stringify(merged));
       migrate();
       state.session = localSession || null; // вход — только локальный
       try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
+      // Если локальные данные добавили что-то сверх базы — сразу сохраняем
+      if (JSON.stringify(merged) !== JSON.stringify(remote)) scheduleSharedSave();
       return 'ok';
     }
     // общей базы ещё нет — отправим текущие данные как основу
@@ -3769,6 +3787,7 @@ function reorderSiblings(type, movedId, targetId) {
 /* init */
 function init() {
   load();
+  loadSharedBase();   // база сравнения для слияния (переживает перезагрузку страницы)
   applyAccent(state.settings.accent);
   document.body.className = state.theme === 'light' ? 'light' : '';
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
@@ -3783,7 +3802,7 @@ function init() {
     loadShared().then((res) => {
       if (res === 'empty') {
         // общая база ещё пуста — сохраним в неё текущие данные
-        sharedBase = null;
+        rememberSharedBase({});
         scheduleSharedSave();
       } else if (res === 'ok') {
         applyAccent(state.settings.accent);
