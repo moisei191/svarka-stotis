@@ -3643,10 +3643,8 @@ function reorderSiblings(type, movedId, targetId) {
 }
 
 /* init */
-async function init() {
+function init() {
   load();
-  // Если Supabase настроен — подтягиваем общую базу поверх локального кеша
-  try { await loadShared(); } catch (e) {}
   applyAccent(state.settings.accent);
   document.body.className = state.theme === 'light' ? 'light' : '';
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
@@ -3655,5 +3653,16 @@ async function init() {
   initDnD();
   installExamGuard();
   render();
+
+  // Подгружаем общую базу в фоне (НЕ блокируем отрисовку) и обновляем экран после
+  if (window.SupabaseAdapter && window.SupabaseAdapter.enabled()) {
+    loadShared().then((updated) => {
+      if (updated) {
+        applyAccent(state.settings.accent);
+        document.body.className = state.theme === 'light' ? 'light' : '';
+        render();
+      }
+    }).catch(() => {});
+  }
 }
 init();
