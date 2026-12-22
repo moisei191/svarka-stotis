@@ -7,9 +7,9 @@
   const KEY = window.SUPABASE_ANON_KEY || '';
 
   // fetch с таймаутом, чтобы сеть/база не «вешали» интерфейс навсегда
-  function fetchT(url, opts = {}) {
+  function fetchT(url, opts = {}, timeout = 4000) {
     const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), 6000);
+    const t = setTimeout(() => ctrl.abort(), timeout);
     return fetch(url, { ...opts, signal: ctrl.signal }).finally(() => clearTimeout(t));
   }
 
@@ -19,7 +19,7 @@
     let lastErr;
     for (let i = 0; i < tries; i++) {
       try {
-        const res = await fetchT(url, opts);
+        const res = await fetchT(url, opts, 6000);
         if (res.status >= 500 && i < tries - 1) { lastErr = new Error('HTTP ' + res.status); await sleep(200 * (i + 1)); continue; }
         return res;
       } catch (e) {
@@ -30,22 +30,27 @@
     throw lastErr;
   }
 
-  // «Хеджированный» запрос: если соединение повисает, через 1.5с запускаем
-  // параллельную попытку и берём первый успешный ответ. Сильно ускоряет
-  // загрузку при нестабильной сети.
+  // «Хеджированный» запрос: сеть до Supabase нестабильна — запросы то мгновенные,
+  // то повисают. Запускаем несколько параллельных попыток и берём первый успех.
   async function fetchRace(url, opts = {}) {
-    const attempt = () => fetchT(url, opts).then((res) => {
+    const attempt = () => fetchT(url, opts, 5000).then((res) => {
       if (!res.ok) throw new Error('HTTP ' + res.status);
       return res;
     });
     return new Promise((resolve, reject) => {
-      let settled = false, errors = 0, started = 0;
-      const start = () => { started++; attempt().then((res) => { if (!settled) { settled = true; resolve(res); } })
-        .catch((e) => { errors++; if (!settled && errors >= 3) { settled = true; reject(e); } }); };
-      start();
-      const timer = setTimeout(() => { if (!settled) start(); }, 1500);
-      setTimeout(() => { if (!settled) start(); }, 3000);
-      setTimeout(() => { clearTimeout(timer); }, 8000);
+      let settled = false;
+      const tryOnce = () => {
+        if (settled) return;
+        attempt().then((res) => { if (!settled) { settled = true; resolve(res); } })
+          .catch(() => { if (!settled) setTimeout(tryOnce, 500); });
+      };
+      // 4 параллельных "волны", каждая повторяет попытку до успеха
+      tryOnce();
+      setTimeout(tryOnce, 400);
+      setTimeout(tryOnce, 900);
+      setTimeout(tryOnce, 1500);
+      // предохранитель от бесконечного ожидания
+      setTimeout(() => { if (!settled) { settled = true; reject(new Error('timeout')); } }, 30000);
     });
   }
 
