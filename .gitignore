@@ -3,6 +3,8 @@
 .env.*
 .credentials.yaml
 credentials.yaml
+*ТОКЕН*
+*.txt
 
 # Файлы, загруженные преподавателем локально (теперь идут в Supabase Storage)
 /uploads/
