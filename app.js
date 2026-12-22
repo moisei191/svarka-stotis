@@ -564,6 +564,29 @@ function render() {
 
 function load0() { if (!state) load(); }
 
+// Принудительное обновление приложения: снять старый кэш и service worker,
+// сбросить историю синхронизации (чтобы настройки пришли из общей базы) и
+// открыть свежую версию. Помогает на телефонах, где приложение «застревает»
+// на старой версии из кэша.
+async function forceAppUpdate() {
+  toast('Обновляем приложение…', 'ok');
+  try {
+    if ('serviceWorker' in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations();
+      await Promise.all(regs.map((r) => { try { return r.unregister(); } catch (e) { return null; } }));
+    }
+  } catch (e) {}
+  try {
+    if (window.caches) {
+      const keys = await caches.keys();
+      await Promise.all(keys.map((k) => caches.delete(k)));
+    }
+  } catch (e) {}
+  try { localStorage.removeItem('stotis_shared_base'); } catch (e) {}
+  // дать время на завершение операций и открыть свежую версию
+  setTimeout(() => { location.replace('./?fresh=' + Date.now()); }, 400);
+}
+
 function renderAuth() {
   $('#sidebar').innerHTML = '';
   $('#bottomNav').innerHTML = '';
@@ -589,6 +612,7 @@ function renderAuth() {
           <button class="btn ghost sm" onclick="showRecoveryForm()">🔑 Забыли пароль?</button>
           <button class="btn ghost sm" onclick="sendRecoveryEmail()">📧 Код на почту</button>
         </div>
+        <button class="btn ghost sm block mt" onclick="forceAppUpdate()">🔄 Обновить приложение</button>
       </div>
     </div>`;
   document.getElementById('stName')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') studentEnter(document.getElementById('stName').value, document.getElementById('stGroup').value); });
@@ -3593,6 +3617,7 @@ window.saveBuilderIcons = saveBuilderIcons;
 window.resetBuilderIcons = resetBuilderIcons;
 window.toggleBuilderSection = toggleBuilderSection;
 window.uploadLogo = uploadLogo;
+window.forceAppUpdate = forceAppUpdate;
 window.testSyncWrite = testSyncWrite;
 window.updateSyncInfo = updateSyncInfo;
 window.syncInfoText = syncInfoText;
