@@ -1,0 +1,22 @@
+# Не отдавать как статику — служебные и лишние файлы
+.git
+.gitignore
+.assetsignore
+node_modules
+uploads
+api
+netlify
+functions
+supabase
+wrangler.jsonc
+worker.js
+serve.js
+package.json
+vercel.json
+netlify.toml
+*.md
+*.docx
+*.txt
+*.log
+scripts
+deploy
