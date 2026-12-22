@@ -3519,14 +3519,27 @@ Object.defineProperty(window, 'miniTab', { get: () => miniTab, set: (v) => { min
 Object.defineProperty(window, 'activeFolder', { get: () => activeFolder, set: (v) => { activeFolder = v; } });
 
 /* ============================================================
-   AI (MASS AI / DeepSeek) через локальный прокси /api/ai
+   AI (MASS AI / DeepSeek) через /api/ai (локальный сервер или
+   serverless-прокси). Если своего прокси нет (статический хостинг),
+   используется резервный прокси Netlify.
    ============================================================ */
+const AI_PROXY_FALLBACK = 'https://svarka-stotis.netlify.app/api/ai';
+
 async function aiCall(action, payload) {
-  const res = await fetch('/api/ai', {
+  const body = JSON.stringify({ action, payload });
+  const tryFetch = (url) => fetch(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ action, payload })
+    body
   });
+  let res;
+  try {
+    res = await tryFetch('/api/ai');
+  } catch (e) { res = null; }
+  // Если локального прокси нет (404/405 на статическом хостинге) — резервный Netlify
+  if (!res || res.status === 404 || res.status === 405) {
+    res = await tryFetch(AI_PROXY_FALLBACK);
+  }
   if (!res.ok) { const j = await res.json().catch(() => ({})); throw new Error(j.error || 'Ошибка ИИ: ' + res.status); }
   return res.json();
 }
