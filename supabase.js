@@ -95,11 +95,22 @@
   // Группы лежат и в основном состоянии (key='state'), и в отдельной
   // МАЛЕНЬКОЙ строке (key='groups', ~150 байт). Телефону с нестабильной
   // связью проще прочитать/записать её, чем всё состояние (12 КБ).
+  //
+  // ВАЖНО: у лёгких запросов своя ОТДЕЛЬНАЯ очередь. Раньше они вставали в
+  // общую очередь за записью всего состояния (readState + writeState могут
+  // идти десятки секунд и повторяться) — и на телефоне нажатие «Добавить»/
+  // «Удалить» ждало эту запись минуту, казалось, что кнопки не работают.
+  let lightChain = Promise.resolve();
+  function light(task) {
+    const p = lightChain.then(task, task);
+    lightChain = p.then(() => {}, () => {});
+    return p;
+  }
   async function readGroups() {
     const c = cfg();
     if (!c) return null;
     try {
-      const res = await enqueue(() => request(c.url + '/rest/v1/app_state?key=eq.groups&select=value', { headers: H(c) }, 2, 9000));
+      const res = await light(() => request(c.url + '/rest/v1/app_state?key=eq.groups&select=value', { headers: H(c) }, 2, 6000));
       if (!res.ok) return null;
       const rows = JSON.parse(res.text || '[]');
       const v = rows[0] && rows[0].value;
@@ -111,12 +122,12 @@
     const c = cfg();
     if (!c) return false;
     try {
-      const res = await enqueue(() => request(c.url + '/rest/v1/app_state?on_conflict=key', {
+      const res = await light(() => request(c.url + '/rest/v1/app_state?on_conflict=key', {
         method: 'POST',
         headers: { ...H(c), 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
         body: JSON.stringify({ key: 'groups', value: { groups: groups || [], at: Number(at) || Date.now() } }),
         keepalive: false
-      }, 3, 25000), true);
+      }, 2, 12000));
       return !!res.ok;
     } catch (e) { return false; }
   }
