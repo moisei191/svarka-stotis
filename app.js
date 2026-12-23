@@ -583,43 +583,61 @@ function groupFieldHtml() {
 }
 
 // ----- Группы в Конструкторе -----
-// Изменения групп важны для всех устройств, поэтому отправляем их сразу
-// (flushShared), а не через отложенную запись.
-function addGroup() {
+// Изменения групп важны для всех устройств, поэтому:
+//  1) берём СВЕЖИЙ список групп из общей базы (а не локальную копию — иначе
+//     устройство с пустым/старым списком могло затереть чужие группы);
+//  2) применяем изменение (добавить/удалить) к этому списку;
+//  3) сразу отправляем в базу (flushShared), не дожидаясь отложенной записи.
+async function withFreshGroups(mutate) {
+  let base = Array.isArray(state.groups) ? state.groups.slice() : [];
+  const A = window.SupabaseAdapter;
+  if (A && A.enabled()) {
+    try {
+      const remote = await A.readState();
+      if (remote && Array.isArray(remote.groups)) base = remote.groups.slice();
+    } catch (e) { /* нет сети — работаем с локальным списком */ }
+  }
+  const next = mutate(base);
+  if (!next) return false;
+  state.groups = next;
+  state.groupsAt = Date.now();
+  save(); flushShared();
+  renderScreen();
+  return true;
+}
+async function addGroup() {
   const inp = document.getElementById('newGroupName');
   const v = String(inp && inp.value || '').trim();
   if (!v) { toast('Введите название группы', 'err'); return; }
-  if (!Array.isArray(state.groups)) state.groups = [];
-  if (state.groups.some(g => g.toLowerCase() === v.toLowerCase())) { toast('Такая группа уже есть', 'err'); return; }
-  state.groups.push(v);
-  state.groupsAt = Date.now();
-  save(); flushShared();
-  toast('Группа добавлена', 'ok');
-  renderScreen();
+  const ok = await withFreshGroups((list) => {
+    if (list.some(g => String(g).toLowerCase() === v.toLowerCase())) { toast('Такая группа уже есть', 'err'); return null; }
+    return list.concat([v]);
+  });
+  if (ok) toast('Группа добавлена', 'ok');
 }
-function delGroup(index) {
+async function delGroup(index) {
   if (!Array.isArray(state.groups)) return;
   const g = state.groups[index];
   if (g === undefined) return;
   if (!confirm('Удалить группу «' + g + '»?')) return;
-  state.groups.splice(index, 1);
-  state.groupsAt = Date.now();
-  save(); flushShared();
-  toast('Группа удалена', 'ok');
-  renderScreen();
+  const ok = await withFreshGroups((list) => list.filter(x => x !== g));
+  if (ok) toast('Группа удалена', 'ok');
 }
-function addGroupsFromStudents() {
-  if (!Array.isArray(state.groups)) state.groups = [];
-  let added = 0;
+async function addGroupsFromStudents() {
+  const candidates = [];
   (state.users || []).forEach(u => {
     if (u.role !== 'student') return;
     const g = String(u.group || '').trim();
-    if (g && !state.groups.includes(g)) { state.groups.push(g); added++; }
+    if (g && !candidates.includes(g)) candidates.push(g);
   });
-  if (added) state.groupsAt = Date.now();
-  save(); if (added) flushShared();
-  toast(added ? ('Добавлено групп: ' + added) : 'Новых групп у студентов нет', added ? 'ok' : 'err');
-  renderScreen();
+  let addedCount = 0;
+  const ok = await withFreshGroups((list) => {
+    const out = list.slice();
+    candidates.forEach(g => { if (!out.includes(g)) { out.push(g); addedCount++; } });
+    return addedCount ? out : null;
+  });
+  if (!ok) toast('Новых групп у студентов нет', 'err');
+  else toast('Добавлено групп: ' + addedCount, 'ok');
 }
 
 /* ============================================================
