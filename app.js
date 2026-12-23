@@ -145,6 +145,41 @@ function migrate() {
   });
 }
 
+// Привести состояние к «полному» виду (со всеми полями, которые добавляет migrate),
+// не трогая текущее state. Нужно для корректного сравнения с общей базой:
+// в базе может не быть новых полей (groups и т.п.), и без нормализации каждое
+// сравнение считалось бы изменением → бесконечные повторные записи.
+function normalizeState(obj) {
+  const copy = JSON.parse(JSON.stringify(obj || {}));
+  delete copy.session;
+  const prevState = state;
+  try {
+    state = copy;
+    migrate();
+    return JSON.parse(JSON.stringify(copy));
+  } finally {
+    state = prevState;
+  }
+}
+
+// Канонический ключ состояния: одинаковый JSON независимо от порядка ключей.
+// Нужен для сравнения «изменилось ли состояние» — порядок ключей после слияния
+// может отличаться, и обычный JSON.stringify давал ложные «изменения».
+function stateKey(obj) {
+  const seen = new WeakSet();
+  const walk = (v) => {
+    if (v && typeof v === 'object') {
+      if (seen.has(v)) return 'null';
+      seen.add(v);
+      if (Array.isArray(v)) return '[' + v.map(walk).join(',') + ']';
+      const keys = Object.keys(v).sort();
+      return '{' + keys.map(k => JSON.stringify(k) + ':' + walk(v[k])).join(',') + '}';
+    }
+    return JSON.stringify(v);
+  };
+  return walk(obj);
+}
+
 function load() {
   try {
     const raw = localStorage.getItem(LS_KEY);
@@ -185,7 +220,7 @@ const LS_SHARED_BASE = 'stotis_shared_base';
 function loadSharedBase() {
   try {
     const raw = localStorage.getItem(LS_SHARED_BASE);
-    if (raw) { sharedBase = JSON.parse(raw); return; }
+    if (raw) { sharedBase = normalizeState(JSON.parse(raw)); return; }
   } catch (e) {}
   sharedBase = null;
 }
@@ -260,12 +295,13 @@ async function pushShared() {
       delete snapshot.session;
       const bytes = JSON.stringify(snapshot).length;
       const remote = await A.readState();
-      const merged = A.mergeStates(sharedBase, snapshot, remote);
+      const remoteN = normalizeState(remote);
+      const merged = A.mergeStates(sharedBase, snapshot, remoteN);
       await A.writeState(merged);
       lastSync = { ts: Date.now(), ok: true, error: '', bytes };
       sharedFailCount = 0;
       if (sharedRetryTimer) { clearTimeout(sharedRetryTimer); sharedRetryTimer = null; }
-      rememberSharedBase(merged);
+      rememberSharedBase(normalizeState(merged));
 
       // Пока шла запись, пользователь мог что-то изменить (например, загрузить логотип).
       // НЕ затираем такие изменения старым снимком — объединяем.
@@ -324,11 +360,17 @@ async function pullSharedInner() {
     const mySnapshot = JSON.parse(JSON.stringify(state));
     delete mySnapshot.session;
     const merged = A.mergeStates(sharedBase, mySnapshot, remote);
-    const changed = JSON.stringify(merged) !== JSON.stringify(mySnapshot);
-    rememberSharedBase(remote);
+    // Сравниваем НОРМАЛИЗОВАННЫЕ состояния (с докатанными полями). Иначе новые
+    // поля (groups и др.), которых ещё нет в базе, на каждом опросе выглядели
+    // бы как изменение и слали бесконечные записи (шторм запросов).
+    const mergedN = normalizeState(merged);
+    const myN = normalizeState(mySnapshot);
+    const remoteN = normalizeState(remote);
+    const changed = stateKey(mergedN) !== stateKey(myN);
+    rememberSharedBase(remoteN);
     // Если локальные изменения (например, добавленные группы) не дошли до базы
     // из-за обрыва сети — досылаем их (самовосстановление синхронизации).
-    if (JSON.stringify(merged) !== JSON.stringify(remote)) scheduleSharedSave();
+    if (stateKey(mergedN) !== stateKey(remoteN)) scheduleSharedSave();
     if (changed) {
       const sess = state.session;
       state = JSON.parse(JSON.stringify(merged));
@@ -378,13 +420,15 @@ async function loadShared() {
       // При первом входе это null → слияние «осторожное»: локальные непустые
       // значения (логотип, баннер) не теряются, даже если в базе их ещё нет.
       const merged = A.mergeStates(sharedBase, localNow, remote);
-      rememberSharedBase(remote);
-      state = JSON.parse(JSON.stringify(merged));
+      const mergedN = normalizeState(merged);
+      const remoteN = normalizeState(remote);
+      rememberSharedBase(remoteN);
+      state = JSON.parse(JSON.stringify(mergedN));
       migrate();
       state.session = localSession || null; // вход — только локальный
       try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
       // Если локальные данные добавили что-то сверх базы — сразу сохраняем
-      if (JSON.stringify(merged) !== JSON.stringify(remote)) scheduleSharedSave();
+      if (stateKey(mergedN) !== stateKey(remoteN)) scheduleSharedSave();
       return 'ok';
     }
     // общей базы ещё нет — отправим текущие данные как основу
