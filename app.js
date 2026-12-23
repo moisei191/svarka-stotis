@@ -300,14 +300,24 @@ function startSharedPolling() {
   sharedPollTimer = setInterval(async () => {
     if (document.hidden) return;
     await pullShared();
-  }, 8000);
+  }, 15000);
 }
 
+let sharedPulling = false;   // уже идёт чтение общей базы (не наслаиваем опросы)
 async function pullShared() {
   const A = window.SupabaseAdapter;
   if (!A || !A.enabled()) return;
   // Не запускаем синхронизацию, пока идёт запись (иначе перетрём свои же изменения)
-  if (sharedSaving) return;
+  if (sharedSaving || sharedPulling) return;
+  sharedPulling = true;
+  try {
+    await pullSharedInner();
+  } finally { sharedPulling = false; }
+}
+
+async function pullSharedInner() {
+  const A = window.SupabaseAdapter;
+  if (!A || !A.enabled()) return;
   try {
     const remote = await A.readState();
     if (!remote) return;

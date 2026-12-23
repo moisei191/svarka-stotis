@@ -7,51 +7,49 @@
   const KEY = window.SUPABASE_ANON_KEY || '';
 
   // fetch с таймаутом, чтобы сеть/база не «вешали» интерфейс навсегда
-  function fetchT(url, opts = {}, timeout = 4000) {
+  function fetchT(url, opts = {}, timeout = 8000) {
     const ctrl = new AbortController();
     const t = setTimeout(() => ctrl.abort(), timeout);
-    return fetch(url, { ...opts, signal: ctrl.signal }).finally(() => clearTimeout(t));
+    return fetch(url, { ...opts, signal: ctrl.signal, cache: 'no-store' }).finally(() => clearTimeout(t));
+  }
+  function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
+
+  // Сеть до Supabase нестабильна (обрывы, зависания). Работаем аккуратно:
+  // ОДИН запрос за раз, последовательные повторы с паузами. Параллельные
+  // «волны» запросов забивали соединения браузера, и запись не проходила.
+  const queue = [];
+  let busy = false;
+  async function drain() {
+    if (busy) return;
+    busy = true;
+    try {
+      while (queue.length) {
+        const item = queue.shift();
+        try { item.resolve(await item.task()); } catch (e) { item.reject(e); }
+      }
+    } finally { busy = false; }
+  }
+  // urgent=true — задача встаёт в начало очереди (запись важнее чтения)
+  function enqueue(task, urgent) {
+    return new Promise((resolve, reject) => {
+      const item = { task, resolve, reject };
+      if (urgent) queue.unshift(item); else queue.push(item);
+      drain();
+    });
   }
 
-  // Повтор при сетевых сбоях (соединение периодически обрывается)
-  function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
-  async function fetchRetry(url, opts = {}, tries = 4) {
+  // Запрос с повторами: только последовательно, с нарастающей паузой.
+  async function request(url, opts = {}, tries = 3) {
     let lastErr;
     for (let i = 0; i < tries; i++) {
       try {
-        const res = await fetchT(url, opts, 6000);
-        if (res.status >= 500 && i < tries - 1) { lastErr = new Error('HTTP ' + res.status); await sleep(200 * (i + 1)); continue; }
-        return res;
-      } catch (e) {
-        lastErr = e;
-        if (i < tries - 1) await sleep(200 * (i + 1));
-      }
+        const res = await fetchT(url, opts);
+        if (res.status >= 500 || res.status === 429) { lastErr = new Error('HTTP ' + res.status); }
+        else return res;   // 2xx/3xx/4xx — ответ получен (4xx не повторяем)
+      } catch (e) { lastErr = e; }
+      if (i < tries - 1) await sleep(400 * Math.pow(2, i));   // 400 → 800 → ...
     }
-    throw lastErr;
-  }
-
-  // «Хеджированный» запрос: сеть до Supabase нестабильна — запросы то мгновенные,
-  // то повисают. Запускаем несколько параллельных попыток и берём первый успех.
-  async function fetchRace(url, opts = {}) {
-    const attempt = () => fetchT(url, opts, 5000).then((res) => {
-      if (!res.ok) throw new Error('HTTP ' + res.status);
-      return res;
-    });
-    return new Promise((resolve, reject) => {
-      let settled = false;
-      const tryOnce = () => {
-        if (settled) return;
-        attempt().then((res) => { if (!settled) { settled = true; resolve(res); } })
-          .catch(() => { if (!settled) setTimeout(tryOnce, 500); });
-      };
-      // 4 параллельных "волны", каждая повторяет попытку до успеха
-      tryOnce();
-      setTimeout(tryOnce, 400);
-      setTimeout(tryOnce, 900);
-      setTimeout(tryOnce, 1500);
-      // предохранитель от бесконечного ожидания
-      setTimeout(() => { if (!settled) { settled = true; reject(new Error('timeout')); } }, 30000);
-    });
+    throw lastErr || new Error('network error');
   }
 
   function cfg() {
@@ -65,7 +63,8 @@
   async function readState() {
     const c = cfg();
     if (!c) return null;
-    const res = await fetchRace(c.url + '/rest/v1/app_state?key=eq.state&select=value', { headers: H(c) });
+    // Чтение — в общую очередь (не чаще одного запроса за раз), с повторами
+    const res = await enqueue(() => request(c.url + '/rest/v1/app_state?key=eq.state&select=value', { headers: H(c) }, 3));
     const rows = await res.json();
     if (!rows.length) return null;
     return rows[0].value;
@@ -76,15 +75,16 @@
     if (!c) return null;
     // UPSERT: надёжно создаёт строку, если её ещё нет, и обновляет существующую.
     // (PATCH по несуществующей строке возвращает 204, но ничего не пишет!)
-    // upsert идемпотентен, поэтому используем параллельные попытки с повторами:
-    // сеть до Supabase периодически обрывает соединение, а одиночная запись
-    // из-за этого терялась (группы/настройки не доходили до других устройств).
-    await fetchRace(c.url + '/rest/v1/app_state?on_conflict=key', {
+    // upsert идемпотентен → безопасно повторять при обрывах.
+    // Запись идёт в НАЧАЛО очереди (urgent), чтобы не терялась в шторме чтений.
+    const body = JSON.stringify({ key: 'state', value });
+    const res = await enqueue(() => request(c.url + '/rest/v1/app_state?on_conflict=key', {
       method: 'POST',
       headers: { ...H(c), 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
-      body: JSON.stringify({ key: 'state', value }),
+      body,
       keepalive: false
-    });
+    }, 4), true);
+    if (!res.ok) throw new Error('Supabase write: ' + res.status);
     return true;
   }
 
@@ -190,18 +190,18 @@
   async function listAnswers() {
     const c = cfg();
     if (!c) return [];
-    const res = await fetchT(c.url + '/rest/v1/exam_answers?select=*&order=created_at.desc', { headers: H(c) });
+    const res = await enqueue(() => request(c.url + '/rest/v1/exam_answers?select=*&order=created_at.desc', { headers: H(c) }, 3));
     if (!res.ok) return [];
     return await res.json();
   }
   async function insertAnswer(a) {
     const c = cfg();
     if (!c) return null;
-    const res = await fetchT(c.url + '/rest/v1/exam_answers', {
+    const res = await enqueue(() => request(c.url + '/rest/v1/exam_answers', {
       method: 'POST',
       headers: { ...H(c), 'Content-Type': 'application/json', Prefer: 'return=representation' },
       body: JSON.stringify(a)
-    });
+    }, 3), true);
     if (!res.ok) throw new Error('Supabase answer insert: ' + res.status);
     return await res.json();
   }
