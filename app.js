@@ -298,6 +298,21 @@ async function pushShared() {
       const bytes = JSON.stringify(snapshot).length;
       const remote = await A.readState();
       const remoteN = normalizeState(remote);
+      // Лёгкая строка групп могла быть записана позже основного состояния
+      // (маленький запрос прошёл, а большой — нет). Не затираем её.
+      try {
+        const lg = await A.readGroups();
+        if (lg && Array.isArray(lg.groups)) {
+          if (Number(lg.at || 0) > Number(remoteN.groupsAt || 0)) {
+            remoteN.groups = lg.groups.slice();
+            remoteN.groupsAt = Number(lg.at || 0);
+          }
+          if (Number(lg.at || 0) > Number(snapshot.groupsAt || 0)) {
+            snapshot.groups = lg.groups.slice();
+            snapshot.groupsAt = Number(lg.at || 0);
+          }
+        }
+      } catch (e) {}
       const merged = A.mergeStates(sharedBase, snapshot, remoteN);
       await A.writeState(merged);
       lastSync = { ts: Date.now(), ok: true, error: '', bytes };
@@ -337,6 +352,9 @@ function startSharedPolling() {
   if (sharedPollTimer) return;
   sharedPollTimer = setInterval(async () => {
     if (document.hidden) return;
+    // Лёгкая подтяжка групп (маленький запрос) — работает даже когда
+    // полное состояние прочитать не удаётся (слабый/медленный интернет).
+    try { await syncGroupsLight(); } catch (e) {}
     await pullShared();
   }, 15000);
 }
@@ -359,8 +377,21 @@ async function pullSharedInner() {
   try {
     const remote = await A.readState();
     if (!remote) return;
+    // Лёгкая строка групп могла быть обновлена позже основного состояния
+    // (телефон с медленной связью успевает записать маленькую строку, а
+    // полное состояние — нет). Учитываем её как источник истины по группам.
+    let lg = null;
+    try { lg = await A.readGroups(); } catch (e) {}
+    if (lg && Array.isArray(lg.groups) && Number(lg.at || 0) > Number(remote.groupsAt || 0)) {
+      remote.groups = lg.groups.slice();
+      remote.groupsAt = Number(lg.at || 0);
+    }
     const mySnapshot = JSON.parse(JSON.stringify(state));
     delete mySnapshot.session;
+    if (lg && Array.isArray(lg.groups) && Number(lg.at || 0) > Number(mySnapshot.groupsAt || 0)) {
+      mySnapshot.groups = lg.groups.slice();
+      mySnapshot.groupsAt = Number(lg.at || 0);
+    }
     const merged = A.mergeStates(sharedBase, mySnapshot, remote);
     // Сравниваем НОРМАЛИЗОВАННЫЕ состояния (с докатанными полями). Иначе новые
     // поля (groups и др.), которых ещё нет в базе, на каждом опросе выглядели
@@ -370,6 +401,16 @@ async function pullSharedInner() {
     const remoteN = normalizeState(remote);
     const changed = stateKey(mergedN) !== stateKey(myN);
     rememberSharedBase(remoteN);
+    // Держим лёгкую строку групп в согласии с основным состоянием
+    // (телефоны читают именно её — она маленькая и быстро приходит).
+    try {
+      const sameGroups = lg && Array.isArray(lg.groups) &&
+        JSON.stringify(lg.groups) === JSON.stringify((merged.groups || []).map(x => String(x || '').trim()).filter(Boolean));
+      const sameAt = lg && Number(lg.at || 0) === Number(merged.groupsAt || 0);
+      if (!sameGroups || !sameAt) {
+        A.writeGroups(merged.groups || [], merged.groupsAt || Date.now()).catch(() => {});
+      }
+    } catch (e) {}
     // Если локальные изменения (например, добавленные группы) не дошли до базы
     // из-за обрыва сети — досылаем их (самовосстановление синхронизации).
     if (stateKey(mergedN) !== stateKey(remoteN)) scheduleSharedSave();
@@ -592,17 +633,75 @@ async function withFreshGroups(mutate) {
   let base = Array.isArray(state.groups) ? state.groups.slice() : [];
   const A = window.SupabaseAdapter;
   if (A && A.enabled()) {
+    // Берём свежий список из ЛЁГКОЙ строки групп (маленький запрос, ~150 байт).
+    // Полное состояние (12 КБ) на медленном мобильном интернете читается долго —
+    // не ждём его: если лёгкое чтение не удалось, работаем с локальным списком.
     try {
-      const remote = await A.readState();
-      if (remote && Array.isArray(remote.groups)) base = remote.groups.slice();
+      const lg = await A.readGroups();
+      if (lg && Array.isArray(lg.groups)) base = lg.groups.slice();
     } catch (e) { /* нет сети — работаем с локальным списком */ }
   }
   const next = mutate(base);
   if (!next) return false;
   state.groups = next;
   state.groupsAt = Date.now();
-  save(); flushShared();
+  save();
+  if (A && A.enabled()) {
+    // Пишем и лёгкую строку групп (быстро, мало байт), и основное состояние.
+    A.writeGroups(next, state.groupsAt).catch(() => {});
+    flushShared();
+  }
   renderScreen();
+  return true;
+}
+
+// Лёгкая подтяжка списка групп из общей базы (маленький запрос).
+// Вызывается на экране входа и при опросе: телефону не нужно читать всё состояние.
+async function syncGroupsLight() {
+  const A = window.SupabaseAdapter;
+  if (!A || !A.enabled()) return false;
+  if (syncGroupsLight._busy) return false;   // защита от наслаивания/рекурсии
+  syncGroupsLight._busy = true;
+  try {
+    return await syncGroupsLightInner(A);
+  } catch (e) { return false; }
+  finally { syncGroupsLight._busy = false; }
+}
+
+async function syncGroupsLightInner(A) {
+  const lg = await A.readGroups();
+  if (!lg || !Array.isArray(lg.groups)) return false;
+  const at = Number(lg.at || 0);
+  const localAt = Number(state.groupsAt || 0);
+  const localGroups = (state.groups || []).map(x => String(x || '').trim()).filter(Boolean);
+  const same = (at === localAt) && JSON.stringify(lg.groups) === JSON.stringify(localGroups);
+  if (same) return false;
+  // Если локальная версия новее (например, её изменили и записали только в
+  // основное состояние) — обновляем лёгкую строку, а не затираем локальное.
+  if (at < localAt) {
+    A.writeGroups(localGroups, localAt).catch(() => {});
+    return false;
+  }
+  // Общая база — источник истины для списка групп (там его ведёт преподаватель).
+  state.groups = lg.groups.slice();
+  state.groupsAt = at;
+  try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
+  if (!currentUser()) {
+    // Экран входа: обновляем список, сохраняя введённое ФИО и выбранную группу.
+    const nameVal = document.getElementById('stName')?.value || '';
+    const curGroup = document.getElementById('stGroup')?.value || '';
+    renderAuth();
+    try {
+      if (nameVal) document.getElementById('stName').value = nameVal;
+      const sel = document.getElementById('stGroup');
+      if (sel && curGroup) sel.value = curGroup;
+    } catch (e) {}
+  } else {
+    const ae = document.activeElement;
+    const typing = ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName || '');
+    const modalOpen = !document.getElementById('modalBg')?.hidden;
+    if (!typing && !modalOpen) renderScreen();
+  }
   return true;
 }
 async function addGroup() {
@@ -615,11 +714,16 @@ async function addGroup() {
   });
   if (ok) toast('Группа добавлена', 'ok');
 }
-async function delGroup(index) {
+async function delGroup(arg) {
   if (!Array.isArray(state.groups)) return;
-  const g = state.groups[index];
-  if (g === undefined) return;
-  if (!confirm('Удалить группу «' + g + '»?')) return;
+  // Принимаем и имя группы, и её индекс (совместимость со старыми кнопками).
+  let g;
+  if (typeof arg === 'number') g = state.groups[arg];
+  else g = String(arg === undefined || arg === null ? '' : arg);
+  if (!g || !state.groups.includes(g)) return;
+  // Без confirm(): в мобильных браузерах/WebView диалог confirm() часто
+  // блокируется и возвращает false — из-за этого удаление групп молча
+  // отменялось. Удаляем сразу, вернуть группу можно той же кнопкой «Добавить».
   const ok = await withFreshGroups((list) => list.filter(x => x !== g));
   if (ok) toast('Группа удалена', 'ok');
 }
@@ -826,12 +930,17 @@ function renderAuth() {
           <button class="btn ghost sm" onclick="sendRecoveryEmail()">📧 Код на почту</button>
         </div>
         <button class="btn ghost sm block mt" onclick="forceAppUpdate()">🔄 Обновить приложение</button>
+        <p class="small muted" style="text-align:center;margin:10px 0 0">Версия приложения: <b id="appVerLabel">${esc(APP_VERSION)}</b></p>
+        ${/netlify\.app$/i.test(location.hostname) ? `<p class="small" style="text-align:center;color:#f59e0b;margin:8px 0 0">⚠️ Вы открываете старую копию сайта. Новый адрес: <a href="https://moisei191.github.io/svarka-stotis/" style="color:var(--accent)">moisei191.github.io/svarka-stotis</a></p>` : ''}
       </div>
     </div>`;
   document.getElementById('stName')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') studentEnter(document.getElementById('stName').value, document.getElementById('stGroup').value); });
   document.getElementById('stGroup')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') studentEnter(document.getElementById('stName').value, document.getElementById('stGroup').value); });
   const lp = document.getElementById('lPass');
   lp?.addEventListener('keydown', (e) => { if (e.key === 'Enter') login(document.getElementById('lLogin').value, lp.value); });
+  // Экран входа: сразу подтягиваем свежий список групп (лёгким запросом) —
+  // чтобы на телефоне появлялись группы, добавленные на другом устройстве.
+  try { syncGroupsLight().catch(() => {}); } catch (e) {}
 }
 
 // Показать форму восстановления (ввод кода)
@@ -946,7 +1055,10 @@ function renderNav() {
       <button class="btn ghost sm block" onclick="toggleTheme()">${state.theme === 'dark' ? '☀️ Светлая тема' : '🌙 Тёмная тема'}</button>
       <button class="btn ghost sm block" onclick="logout()">Выйти</button>
     </div>`;
-  $('#bottomNav').innerHTML = items.slice(0, 5).map(n => `
+  // В нижнем меню — ВСЕ разделы (прокручивается по горизонтали).
+  // Раньше показывались только первые 5, и преподаватель с телефона не мог
+  // попасть в «Конструктор» и «Преподавателю» (они в конце списка).
+  $('#bottomNav').innerHTML = items.map(n => `
     <button data-nav="${n.id}" class="${view === n.id ? 'active' : ''}"><span class="bico">${icon(n.icokey)}</span>${n.label}</button>`).join('');
   document.querySelectorAll('[data-nav]').forEach(b => b.addEventListener('click', () => {
     const target = b.dataset.nav;
@@ -3364,7 +3476,7 @@ function screenBuilder() {
     ${accCard('builder-groups', '👥 Группы студентов', `
       <p class="small muted">Добавьте группы — студент при входе выберет свою из списка. Если список пуст, студент вводит группу вручную.</p>
       <div class="group-chips">
-        ${groups.length ? groups.map((g, i) => `<span class="group-chip">${esc(g)}<button class="group-chip-x" onclick="delGroup(${i})" title="Удалить">✕</button></span>`).join('')
+        ${groups.length ? groups.map((g, i) => `<span class="group-chip">${esc(g)}<button type="button" class="group-chip-x" data-group="${escapeAttr(g)}" title="Удалить" aria-label="Удалить группу ${escapeAttr(g)}">✕</button></span>`).join('')
           : '<p class="muted" style="margin:0">Групп пока нет.</p>'}
       </div>
       <div class="row mt">
@@ -4051,6 +4163,20 @@ function cleanupDnd() {
   document.querySelectorAll('.dragging, .drop-target').forEach(x => x.classList.remove('dragging', 'drop-target'));
 }
 
+// Кнопка удаления группы: делегированный обработчик (надёжно работает на
+// телефонах, где inline-onclick в перерисованной разметке иногда не срабатывает).
+function initGroupButtons() {
+  if (window.__groupBtnBound) return;
+  window.__groupBtnBound = true;
+  document.addEventListener('click', (e) => {
+    const btn = e.target && e.target.closest ? e.target.closest('.group-chip-x') : null;
+    if (!btn) return;
+    e.preventDefault();
+    const g = btn.dataset.group;
+    if (g) delGroup(g);
+  }, true);
+}
+
 function initDnD() {
   document.addEventListener('dragstart', (e) => {
     const el = e.target.closest('[data-did]');
@@ -4149,6 +4275,7 @@ function init() {
     }).catch(() => {});
   }
   initDnD();
+  initGroupButtons();
   installExamGuard();
   render();
 
@@ -4173,9 +4300,13 @@ function init() {
   document.addEventListener('visibilitychange', () => {
     if (!window.SupabaseAdapter || !window.SupabaseAdapter.enabled()) return;
     if (document.hidden) flushShared();
-    else pullShared();   // вернулись на вкладку — сразу подтянуть свежие данные
+    else { try { syncGroupsLight().catch(() => {}); } catch (e) {} pullShared(); }   // вернулись на вкладку — сразу подтянуть свежие данные
   });
   // При возврате фокуса на окно — тоже обновить (логотип мог поменяться на другом устройстве)
-  window.addEventListener('focus', () => { if (window.SupabaseAdapter && window.SupabaseAdapter.enabled()) pullShared(); });
+  window.addEventListener('focus', () => {
+    if (!window.SupabaseAdapter || !window.SupabaseAdapter.enabled()) return;
+    try { syncGroupsLight().catch(() => {}); } catch (e) {}
+    pullShared();
+  });
 }
 init();

@@ -91,6 +91,36 @@
     return true;
   }
 
+  // ---------- лёгкая синхронизация групп ----------
+  // Группы лежат и в основном состоянии (key='state'), и в отдельной
+  // МАЛЕНЬКОЙ строке (key='groups', ~150 байт). Телефону с нестабильной
+  // связью проще прочитать/записать её, чем всё состояние (12 КБ).
+  async function readGroups() {
+    const c = cfg();
+    if (!c) return null;
+    try {
+      const res = await enqueue(() => request(c.url + '/rest/v1/app_state?key=eq.groups&select=value', { headers: H(c) }, 2, 9000));
+      if (!res.ok) return null;
+      const rows = JSON.parse(res.text || '[]');
+      const v = rows[0] && rows[0].value;
+      if (!v || !Array.isArray(v.groups)) return null;
+      return { groups: v.groups.map(x => String(x || '').trim()).filter(Boolean), at: Number(v.at || 0) };
+    } catch (e) { return null; }
+  }
+  async function writeGroups(groups, at) {
+    const c = cfg();
+    if (!c) return false;
+    try {
+      const res = await enqueue(() => request(c.url + '/rest/v1/app_state?on_conflict=key', {
+        method: 'POST',
+        headers: { ...H(c), 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
+        body: JSON.stringify({ key: 'groups', value: { groups: groups || [], at: Number(at) || Date.now() } }),
+        keepalive: false
+      }, 3, 25000), true);
+      return !!res.ok;
+    } catch (e) { return false; }
+  }
+
   // ---------- умное слияние состояний ----------
   // base   — состояние, каким мы его последний раз видели в общей базе
   // local  — наши текущие данные
@@ -234,5 +264,5 @@
   // Диагностика сетевого слоя (для отладки синхронизации)
   function debug() { return { busy, queue: queue.length }; }
 
-  window.SupabaseAdapter = { enabled, readState, writeState, mergeWrite, mergeStates, listAnswers, insertAnswer, debug };
+  window.SupabaseAdapter = { enabled, readState, writeState, readGroups, writeGroups, mergeWrite, mergeStates, listAnswers, insertAnswer, debug };
 })();
