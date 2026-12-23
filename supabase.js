@@ -6,12 +6,6 @@
   const URL = window.SUPABASE_URL || '';
   const KEY = window.SUPABASE_ANON_KEY || '';
 
-  // fetch с таймаутом, чтобы сеть/база не «вешали» интерфейс навсегда
-  function fetchT(url, opts = {}, timeout = 8000) {
-    const ctrl = new AbortController();
-    const t = setTimeout(() => ctrl.abort(), timeout);
-    return fetch(url, { ...opts, signal: ctrl.signal, cache: 'no-store' }).finally(() => clearTimeout(t));
-  }
   function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
   // Сеть до Supabase нестабильна (обрывы, зависания). Работаем аккуратно:
@@ -39,17 +33,22 @@
   }
 
   // Запрос с повторами: только последовательно, с нарастающей паузой.
-  // ВАЖНО: запись в Supabase из браузера может идти 7–20 секунд (медленная
-  // отдача сети), поэтому для неё даём большой таймаут (25 с), иначе мы сами
-  // обрывали успешную запись. Чтение обычно быстрое (0.2–1 с) — 8 с хватает.
+  // ВАЖНО: тело ответа читаем ПОД ТЕМ ЖЕ таймаутом, что и запрос. Раньше
+  // таймаут снимался сразу после получения заголовков, и res.json() мог
+  // висеть вечно — из-за этого pushShared застревал (sharedSaving=true) и
+  // синхронизация больше не запускалась.
   async function request(url, opts = {}, tries = 3, timeout = 8000) {
     let lastErr;
     for (let i = 0; i < tries; i++) {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), timeout);
       try {
-        const res = await fetchT(url, opts, timeout);
+        const res = await fetch(url, { ...opts, signal: ctrl.signal, cache: 'no-store' });
+        const text = await res.text();   // тело — под тем же таймаутом
+        clearTimeout(t);
         if (res.status >= 500 || res.status === 429) { lastErr = new Error('HTTP ' + res.status); }
-        else return res;   // 2xx/3xx/4xx — ответ получен (4xx не повторяем)
-      } catch (e) { lastErr = e; }
+        else return { status: res.status, ok: res.ok, text };   // 4xx тоже не повторяем
+      } catch (e) { lastErr = e; clearTimeout(t); }
       if (i < tries - 1) await sleep(400 * Math.pow(2, i));   // 400 → 800 → ...
     }
     throw lastErr || new Error('network error');
@@ -68,7 +67,8 @@
     if (!c) return null;
     // Чтение — в общую очередь (не чаще одного запроса за раз), с повторами
     const res = await enqueue(() => request(c.url + '/rest/v1/app_state?key=eq.state&select=value', { headers: H(c) }, 3));
-    const rows = await res.json();
+    let rows = [];
+    try { rows = JSON.parse(res.text || '[]'); } catch (e) {}
     if (!rows.length) return null;
     return rows[0].value;
   }
@@ -195,7 +195,7 @@
     if (!c) return [];
     const res = await enqueue(() => request(c.url + '/rest/v1/exam_answers?select=*&order=created_at.desc', { headers: H(c) }, 3));
     if (!res.ok) return [];
-    return await res.json();
+    try { return JSON.parse(res.text || '[]'); } catch (e) { return []; }
   }
   async function insertAnswer(a) {
     const c = cfg();
@@ -204,10 +204,13 @@
       method: 'POST',
       headers: { ...H(c), 'Content-Type': 'application/json', Prefer: 'return=representation' },
       body: JSON.stringify(a)
-    }, 3), true);
+    }, 3, 25000), true);
     if (!res.ok) throw new Error('Supabase answer insert: ' + res.status);
-    return await res.json();
+    try { return JSON.parse(res.text || '[]'); } catch (e) { return []; }
   }
 
-  window.SupabaseAdapter = { enabled, readState, writeState, mergeWrite, mergeStates, listAnswers, insertAnswer };
+  // Диагностика сетевого слоя (для отладки синхронизации)
+  function debug() { return { busy, queue: queue.length }; }
+
+  window.SupabaseAdapter = { enabled, readState, writeState, mergeWrite, mergeStates, listAnswers, insertAnswer, debug };
 })();
