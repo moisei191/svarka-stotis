@@ -84,7 +84,8 @@ function seed() {
     hiddenExams: [],
     examRenames: {},
     session: null,
-    theme: 'dark'
+    theme: 'dark',
+    groups: []
   };
 }
 
@@ -133,6 +134,8 @@ function migrate() {
   if (state.lockedExamFolders === undefined) state.lockedExamFolders = [];
   if (state.hiddenExams === undefined) state.hiddenExams = [];
   if (state.examRenames === undefined) state.examRenames = {};
+  if (!Array.isArray(state.groups)) state.groups = [];
+  state.groups = state.groups.map(g => String(g || '').trim()).filter(Boolean);
   // доустановить поля у старых попыток экзаменов
   (state.examAttempts || []).forEach((a, i) => {
     if (a.id === undefined) a.id = 'at' + i + '_' + Math.random().toString(36).slice(2, 8);
@@ -454,6 +457,8 @@ function studentEnter(name, group) {
   const g = (String(group || '')).trim();
   if (!n) { toast('Введите ваше ФИО', 'err'); return; }
   if (!g) { toast('Введите вашу группу', 'err'); return; }
+  const list = allGroups();
+  if (list.length && !list.includes(g)) { toast('Выберите группу из списка', 'err'); return; }
   let u = state.users.find((x) => x.role === 'student' && x.name.toLowerCase() === n.toLowerCase());
   if (!u) {
     u = { id: uid(), name: n, role: 'student', group: g };
@@ -465,6 +470,62 @@ function studentEnter(name, group) {
   save();
   toast('Добро пожаловать, ' + u.name + ' (группа ' + u.group + ')!', 'ok');
   render();
+}
+
+// Список доступных групп: заданные преподавателем в Конструкторе +
+// группы, которые уже есть у студентов (чтобы старые студенты не потерялись).
+function allGroups() {
+  const out = [];
+  const push = (v) => { const s = String(v || '').trim(); if (s && !out.includes(s)) out.push(s); };
+  (state.groups || []).forEach(push);
+  (state.users || []).forEach(u => { if (u.role === 'student') push(u.group); });
+  return out;
+}
+
+// Поле «Группа» на экране входа: список из Конструктора, а если список пуст —
+// обычное текстовое поле (как раньше).
+function groupFieldHtml() {
+  const list = allGroups();
+  if (!list.length) return `<input id="stGroup" placeholder="Например: СВ-21" />`;
+  return `<select id="stGroup">
+      <option value="">— выберите группу —</option>
+      ${list.map(g => `<option value="${esc(g)}">${esc(g)}</option>`).join('')}
+    </select>`;
+}
+
+// ----- Группы в Конструкторе -----
+function addGroup() {
+  const inp = document.getElementById('newGroupName');
+  const v = String(inp && inp.value || '').trim();
+  if (!v) { toast('Введите название группы', 'err'); return; }
+  if (!Array.isArray(state.groups)) state.groups = [];
+  if (state.groups.some(g => g.toLowerCase() === v.toLowerCase())) { toast('Такая группа уже есть', 'err'); return; }
+  state.groups.push(v);
+  save();
+  toast('Группа добавлена', 'ok');
+  renderScreen();
+}
+function delGroup(index) {
+  if (!Array.isArray(state.groups)) return;
+  const g = state.groups[index];
+  if (g === undefined) return;
+  if (!confirm('Удалить группу «' + g + '»?')) return;
+  state.groups.splice(index, 1);
+  save();
+  toast('Группа удалена', 'ok');
+  renderScreen();
+}
+function addGroupsFromStudents() {
+  if (!Array.isArray(state.groups)) state.groups = [];
+  let added = 0;
+  (state.users || []).forEach(u => {
+    if (u.role !== 'student') return;
+    const g = String(u.group || '').trim();
+    if (g && !state.groups.includes(g)) { state.groups.push(g); added++; }
+  });
+  save();
+  toast(added ? ('Добавлено групп: ' + added) : 'Новых групп у студентов нет', added ? 'ok' : 'err');
+  renderScreen();
 }
 
 /* ============================================================
@@ -574,6 +635,36 @@ function render() {
 
 function load0() { if (!state) load(); }
 
+// ---------- сворачиваемые секции (аккордеоны) ----------
+// Храним состояние свёрнутости в памяти вкладки: после перерисовки экрана
+// (onclick → render()) раскрытые секции остаются раскрытыми.
+// Значения: true — раскрыто, false/undefined — свёрнуто.
+const openSections = {};
+
+// Сворачиваемая карточка-аккордеон. key — уникальный ключ секции
+// (например 'builder-icons'), title — заголовок, body — внутренний HTML.
+// По умолчанию раскрыта; opts.defaultOpen = false — свёрнута изначально.
+function accCard(key, title, body, opts) {
+  opts = opts || {};
+  const dflt = opts.defaultOpen !== false;
+  const open = (openSections[key] === undefined) ? dflt : openSections[key];
+  return `<details class="card mb acc-card" data-acc="${esc(key)}"${open ? ' open' : ''}>
+    <summary class="acc-sum"><span class="acc-title">${title}</span></summary>
+    <div class="acc-body">${body}</div>
+  </details>`;
+}
+
+// Сохранять состояние раскрытия карточек (событие toggle не всплывает,
+// поэтому ловим его на фазе перехвата на документе — один раз на всё приложение).
+function initAccordions() {
+  if (window.__accBound) return;
+  window.__accBound = true;
+  document.addEventListener('toggle', (e) => {
+    const d = e.target;
+    if (d && d.matches && d.matches('details[data-acc]')) openSections[d.dataset.acc] = d.open;
+  }, true);
+}
+
 // Принудительное обновление приложения: снять старый кэш и service worker,
 // сбросить историю синхронизации (чтобы настройки пришли из общей базы) и
 // открыть свежую версию. Помогает на телефонах, где приложение «застревает»
@@ -609,7 +700,7 @@ function renderAuth() {
       <label class="field">👤 Студент — ФИО</label>
       <input id="stName" placeholder="Например: Иванов Иван" />
       <label class="field">🏫 Группа</label>
-      <input id="stGroup" placeholder="Например: СВ-21" />
+      ${groupFieldHtml()}
       <button class="btn primary block mt" onclick="studentEnter(document.getElementById('stName').value, document.getElementById('stGroup').value)">Продолжить как студент</button>
       <p class="small muted" style="text-align:center">Регистрация не нужна — прогресс запомнится по вашему имени и группе.</p>
 
@@ -898,19 +989,20 @@ function bannerSubFor(u) {
 }
 
 function screenHome(u) {
+  const admin = isAdmin();
   const today = dailyProgress(u.id);
   const st = studentStats(u.id);
   const badge = unclaimedPrize(u.id);
   const banner = homeBannerSrc();
   return `
-    ${topbar('Главная', 'Панель студента — быстрое обучение и награды')}
+    ${topbar('Главная', admin ? 'Панель преподавателя — управление обучением' : 'Панель студента — быстрое обучение и награды')}
     <div class="home-banner mb" style="background-image:url('${esc(banner)}')">
       <div class="home-banner-overlay">
         <h1 class="home-banner-title">${esc(bannerTitleFor(u))}</h1>
         <p class="home-banner-sub">${esc(bannerSubFor(u))}</p>
       </div>
     </div>
-    ${badge ? `
+    ${(badge && !admin) ? `
       <div class="card mb" style="border-color: var(--accent); animation: pop .4s ease">
         <div class="spread">
           <div><h3 style="margin:0;color:var(--accent)">🏆 Вы получили приз!</h3>
@@ -918,6 +1010,7 @@ function screenHome(u) {
           <button class="btn primary sm" onclick="claimPrize('${escapeAttr(badge)}')">Получить</button>
         </div>
       </div>` : ''}
+    ${admin ? '' : `
     <div class="grid cols-3 mb">
       <div class="card metric orange"><div class="num">${st.points}</div><div class="lbl">баллов</div></div>
       <div class="card metric arc"><div class="num">${st.stars}</div><div class="lbl">звёзд</div></div>
@@ -929,6 +1022,7 @@ function screenHome(u) {
       <div id="dailyBox"></div>
     </div>
 
+    `}
     <h3 class="section-title">🧰 Быстрый доступ</h3>
     <div class="grid cols-2">
       ${miniTilesForHome().slice(0, 6).map(t => tileHTML(t)).join('')}
@@ -975,6 +1069,7 @@ function drawDaily() {
   const admin = isAdmin();
   const done = dailyProgress(u.id);
   const el = $('#dailyBox');
+  if (!el) return;   // на главной преподавателя ежедневного задания нет
   if (done) {
     el.innerHTML = `<p>✅ Задания сегодня выполнены: <b>${done.correct}/${done.total}</b> правильно.</p><p class="small muted">Приходите завтра за новой парой заданий и баллами!</p>`;
     return;
@@ -1089,7 +1184,7 @@ function screenCourses(u) {
   return `
     ${topbar('Обучение', 'Курсы с материалами и заданиями')}
     ${admin ? `<div class="row mb"><button class="btn primary" onclick="newFolder(null)">➕ Новый курс</button></div>` : ''}
-    <div class="list">
+    ${accCard('courses-root', `${icon('folder')} Курсы <span class="acc-count">${roots.length}</span>`, `<div class="list">
       ${roots.map(f => {
         const done = folderDone(u.id, f.id);
         return `
@@ -1109,7 +1204,7 @@ function screenCourses(u) {
           </div>
         </div>`;
       }).join('') || '<p class="muted">Курсов пока нет. Нажмите «Новый курс».</p>'}
-    </div>`;
+    </div>`)}`;
 }
 
 function folderStatsLine(folderId) {
@@ -1159,7 +1254,7 @@ function openFolder(id) {
     </div>
     <p class="small muted mb">💡 Перетаскивайте элементы мышью, чтобы менять порядок; документ можно перетащить в подпапку.</p>` : (f.locked ? '<p class="muted">Эта папка закрыта преподавателем.</p>' : '')}
 
-    ${subs.length ? `<h3 class="section-title">${icon('subfolder')} Папки</h3><div class="list mb">` +
+    ${subs.length ? accCard('folder-' + id + '-folders', `${icon('subfolder')} Папки <span class="acc-count">${subs.length}</span>`, `<div class="list">` +
       subs.map(c => `
         <div class="item" data-dt="folder" data-did="${c.id}" draggable="${admin}">
           <div class="ico-lg subfolder">${c.locked ? icon('lock') : icon('subfolder')}</div>
@@ -1173,9 +1268,9 @@ function openFolder(id) {
                  <button class="btn danger sm" onclick="delFolder('${c.id}')">🗑</button>`
               : (c.locked ? `<button class="btn closed sm" disabled>${icon('lock')} Закрыть</button>` : `<button class="btn open sm" onclick="openFolder('${c.id}')">${icon('unlock')} Открыть</button>`)}
           </div>
-        </div>`).join('') + `</div>` : ''}
+        </div>`).join('') + `</div>`) : ''}
 
-    ${mats.length ? `<h3 class="section-title">${icon('doc')} Документы</h3><div class="list mb">` +
+    ${mats.length ? accCard('folder-' + id + '-docs', `${icon('doc')} Документы <span class="acc-count">${mats.length}</span>`, `<div class="list">` +
       mats.map(m => {
         const lockedM = m.locked;
         const isFile = !!(m.file && m.file.url);
@@ -1200,14 +1295,13 @@ function openFolder(id) {
             <button class="btn danger sm" onclick="delMaterial('${m.id}')">🗑</button>` : ''}
           </div>
         </div>`;
-      }).join('') + `</div>` : '<p class="muted">Документов в этой папке пока нет.</p>'}
+      }).join('') + `</div>`) : '<p class="muted">Документов в этой папке пока нет.</p>'}
 
-    <h3 class="section-title">🎲 Задания по всему курсу</h3>
-    <div class="grid cols-2">
+    ${accCard('folder-' + id + '-tasks', '🎲 Задания по всему курсу', `<div class="grid cols-2">
       <button class="btn arc block" onclick="genTasks('${f.id}', 'quiz')">🎲 Сгенерировать тест</button>
       <button class="btn arc block" onclick="genTasks('${f.id}', 'cards')">🃏 Сгенерировать карточки</button>
       <button class="btn arc block" onclick="genTasks('${f.id}', 'open')">🧠 Открытые вопросы (ИИ)</button>
-    </div>`;
+    </div>`)}`;
 }
 
 function readMaterial(id) {
@@ -2555,12 +2649,8 @@ function screenExams(u) {
     </div>` : ''}
     ${[...folders.entries()].map(([folder, exams]) => {
       const locked = isExamFolderLocked(folder);
-      return `
-      <div class="card mb">
-        <div class="spread mb">
-          <h3 class="section-title" style="margin:0">📁 ${esc(folder)} ${locked ? '<span class="badge lock">заблокирована</span>' : '<span class="badge ok">открыта</span>'}</h3>
-          ${admin ? `<button class="btn ${locked ? 'open' : 'closed'} sm" onclick="toggleExamFolderLock('${escapeAttr(folder)}')">${locked ? '🔓 Разблокировать' : '🔒 Заблокировать'}</button>` : ''}
-        </div>
+      return accCard('examfolder-' + folder, `📁 ${esc(folder)} ${locked ? '<span class="badge lock">заблокирована</span>' : '<span class="badge ok">открыта</span>'} <span class="acc-count">${exams.length}</span>`, `
+        ${admin ? `<div class="row mb"><button class="btn ${locked ? 'open' : 'closed'} sm" style="flex:none" onclick="toggleExamFolderLock('${escapeAttr(folder)}')">${locked ? '🔓 Разблокировать' : '🔒 Заблокировать'}</button></div>` : ''}
         <div class="list">
           ${exams.map(e => {
             const avail = examAvailableFor(e, admin);
@@ -2578,8 +2668,7 @@ function screenExams(u) {
               </div>
             </div>`;
           }).join('')}
-        </div>
-      </div>`;
+        </div>`);
     }).join('') || '<p class="muted">Экзаменов пока нет. Добавьте документ с билетами.</p>'}
   `;
 }
@@ -3074,11 +3163,11 @@ function studentsByGroup(students) {
    ============================================================ */
 function screenBuilder() {
   const s = state.settings;
+  const groups = (state.groups || []);
   return `
     ${topbar('Конструктор приложения', 'Настройка интерфейса и функций')}
 
-    <div class="card mb">
-      <h3>🎨 Внешний вид</h3>
+    ${accCard('builder-appearance', '🎨 Внешний вид', `
       <div class="grid cols-2">
         <div>
           <label class="field">Название приложения</label>
@@ -3158,10 +3247,24 @@ function screenBuilder() {
           <button class="btn ghost sm" onclick="updateSyncInfo()">Обновить статус</button>
         </div>
       </div>
-    </div>
+    `)}
 
-    <div class="card mb">
-      <h3>🧭 Разделы для студентов</h3>
+    ${accCard('builder-groups', '👥 Группы студентов', `
+      <p class="small muted">Добавьте группы — студент при входе выберет свою из списка. Если список пуст, студент вводит группу вручную.</p>
+      <div class="group-chips">
+        ${groups.length ? groups.map((g, i) => `<span class="group-chip">${esc(g)}<button class="group-chip-x" onclick="delGroup(${i})" title="Удалить">✕</button></span>`).join('')
+          : '<p class="muted" style="margin:0">Групп пока нет.</p>'}
+      </div>
+      <div class="row mt">
+        <input id="newGroupName" placeholder="Например: СВ-21" onkeydown="if(event.key==='Enter'){addGroup();}" />
+        <button class="btn primary" style="flex:none" onclick="addGroup()">➕ Добавить группу</button>
+      </div>
+      <div class="row mt">
+        <button class="btn ghost sm" style="flex:none" onclick="addGroupsFromStudents()">↗️ Добавить группы из списка студентов</button>
+      </div>
+    `)}
+
+    ${accCard('builder-sections', '🧭 Разделы для студентов', `
       <p class="small muted">Включайте или скрывайте разделы в меню студента.</p>
       <div class="list">
         ${[
@@ -3176,10 +3279,9 @@ function screenBuilder() {
           <button class="btn ${s[x.key] ? 'open' : 'closed'} sm" onclick="toggleBuilderSection('${x.key}')">${s[x.key] ? '✅ Показан' : '🚫 Скрыт'}</button>
         </div>`).join('')}
       </div>
-    </div>
+    `)}
 
-    <div class="card mb">
-      <h3>🎮 Геймификация и обучение</h3>
+    ${accCard('builder-gamification', '🎮 Геймификация и обучение', `
       <div class="grid cols-2">
         <div>
           <label class="field">Баллов за ежедневное задание</label>
@@ -3199,10 +3301,9 @@ function screenBuilder() {
         </div>
       </div>
       <button class="btn primary mt" onclick="saveBuilderGamification()">💾 Сохранить</button>
-    </div>
+    `)}
 
-    <div class="card mb">
-      <h3>🔤 Иконки приложения</h3>
+    ${accCard('builder-icons', '🔤 Иконки приложения', `
       <p class="small muted">Измените эмодзи-иконки для разделов и элементов. Введите новый символ (эмодзи или текст из 1–4 символов) и нажмите «Сохранить иконки». Пустое поле вернёт стандартную иконку.</p>
       <div class="icon-editor">
         ${ICON_EDITOR_KEYS.map(k => `
@@ -3218,17 +3319,16 @@ function screenBuilder() {
         <button class="btn primary" onclick="saveBuilderIcons()">💾 Сохранить иконки</button>
         <button class="btn danger" onclick="resetBuilderIcons()">↩️ Сбросить все</button>
       </div>
-    </div>
+    `, { defaultOpen: false })}
 
-    <div class="card">
-      <h3>⚙️ Инструменты</h3>
+    ${accCard('builder-tools', '⚙️ Инструменты', `
       <div class="row">
         <button class="btn" onclick="exportData()">📤 Экспорт данных</button>
         <button class="btn" onclick="importData()">📥 Импорт данных</button>
         <button class="btn danger" onclick="resetAll()">♻️ Сбросить к демо</button>
       </div>
       <p class="small muted mt">Экспорт сохраняет все папки, материалы, студентов и настройки в файл. Импорт восстановит их на другом устройстве.</p>
-    </div>
+    `)}
   `;
 }
 
@@ -3362,8 +3462,8 @@ function screenAdmin() {
   const students = state.users.filter(u => u.role === 'student');
   return `
     ${topbar('Преподавателю', 'Управление настройками и данными')}
-    <div class="card mb">
-      <h3>🔐 Учётная запись преподавателя</h3>
+
+    ${accCard('admin-account', '🔐 Учётная запись преподавателя', `
       <div class="grid cols-2">
         <div>
           <label class="field">Текущий логин</label>
@@ -3386,10 +3486,9 @@ function screenAdmin() {
         <button class="btn primary" onclick="saveAdminCredentials()">💾 Сохранить учётку</button>
         <button class="btn ghost" onclick="sendRecoveryEmail()">📧 Отправить код на ${esc(s.teacherEmail)}</button>
       </div>
-    </div>
+    `)}
 
-    <div class="card mb">
-      <h3>📧 Отправка писем (EmailJS)</h3>
+    ${accCard('admin-email', '📧 Отправка писем (EmailJS)', `
       <p class="small muted">Чтобы код восстановления уходил на почту автоматически (без почтового клиента), подключите EmailJS. Зарегистрируйтесь на emailjs.com, создайте сервис и шаблон, затем вставьте их ID и публичный ключ. Эти значения хранятся локально.</p>
       <div class="grid cols-2">
         <div>
@@ -3421,10 +3520,9 @@ function screenAdmin() {
         </div>
         <div id="smtpHint" style="display:none; margin-top:10px" class="small muted"></div>
       </div>
-    </div>
+    `)}
 
-    <div class="card mb">
-      <h3>🎁 Настройка приза</h3>
+    ${accCard('admin-prize', '🎁 Настройка приза', `
       <label class="field">Описание приза за прохождение курса</label>
       <input id="sPrize" value="${esc(s.prizeTitle)}" />
       <div class="row mt">
@@ -3436,27 +3534,25 @@ function screenAdmin() {
       <label class="field">E-mail преподавателя (обратная связь)</label>
       <input id="sEmail" value="${esc(s.teacherEmail)}" />
       <button class="btn primary mt" onclick="saveSettings()">Сохранить настройки</button>
-    </div>
+    `)}
 
-    <div class="card mb">
-      <h3>👥 Студенты (${students.length})</h3>
+    ${accCard('admin-students', '👥 Студенты <span class="acc-count">' + students.length + '</span>', `
       <div class="list">
         ${students.map(u => `<div class="item"><div class="ico-lg">${icon('student')}</div>
           <div class="grow"><div class="t">${esc(u.name)}${u.group ? ' <span class="badge arc">' + esc(u.group) + '</span>' : ''}</div><div class="d">логин: ${esc(u.login)}</div></div>
           <span class="badge arc">${studentStats(u.id).points} баллов</span>
           <button class="btn danger sm" onclick="delUser('${u.id}')">🗑</button></div>`).join('') || '<p class="muted">Студентов пока нет.</p>'}
       </div>
-    </div>
+    `)}
 
-    <div class="card">
-      <h3>💾 Данные</h3>
+    ${accCard('admin-data', '💾 Данные', `
       <p class="small muted">Данные хранятся в браузере. Делайте резервную копию и переносите её на другие устройства.</p>
       <div class="row">
         <button class="btn" onclick="exportData()">Экспорт (JSON)</button>
         <button class="btn" onclick="importData()">Импорт</button>
         <button class="btn danger" onclick="resetAll()">Сбросить к демо</button>
       </div>
-    </div>`;
+    `)}`;
 }
 function saveSettings() {
   state.settings.prizeTitle = $('#sPrize').value.trim() || state.settings.prizeTitle;
@@ -3557,6 +3653,7 @@ function afterRender() {
   if (view === 'assistant') drawChat();
   if (view === 'courses' && activeFolder) { /* folder already rendered by openFolder */ }
   if (view === 'builder') bindIconEditor();
+  initAccordions();
 }
 
 // Живой предпросмотр иконки при вводе в Конструкторе
@@ -3573,6 +3670,9 @@ function bindIconEditor() {
 /* globals for inline onclick */
 window.login = login;
 window.studentEnter = studentEnter;
+window.addGroup = addGroup;
+window.delGroup = delGroup;
+window.addGroupsFromStudents = addGroupsFromStudents;
 window.logout = logout;
 window.changeAdminCredentials = changeAdminCredentials;
 window.saveAdminCredentials = saveAdminCredentials;

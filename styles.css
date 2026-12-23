@@ -514,6 +514,48 @@ label.field { display: block; font-size: 12.5px; color: var(--muted); margin: 12
   text-shadow: 0 1px 8px rgba(0,0,0,.7);
 }
 
+/* ===== сворачиваемые карточки-аккордеоны ===== */
+details.acc-card {
+  padding: 0; overflow: hidden;
+}
+details.acc-card > summary.acc-sum {
+  list-style: none; cursor: pointer; user-select: none;
+  display: flex; align-items: center; gap: 10px;
+  padding: 16px 18px; font-weight: 700; font-size: 16px;
+  background: var(--card-head, transparent);
+}
+details.acc-card > summary.acc-sum::-webkit-details-marker { display: none; }
+details.acc-card > summary.acc-sum::before {
+  content: '▸'; color: var(--accent); font-size: 14px; flex: none;
+  transition: transform .18s ease;
+}
+details.acc-card[open] > summary.acc-sum::before { transform: rotate(90deg); }
+details.acc-card[open] > summary.acc-sum { border-bottom: 1px solid var(--line); }
+details.acc-card .acc-title { flex: 1; min-width: 0; }
+details.acc-card .acc-count {
+  display: inline-block; margin-left: 8px; padding: 2px 9px; border-radius: 999px;
+  background: var(--panel-2); color: var(--muted); font-size: 12px; font-weight: 700;
+  vertical-align: middle;
+}
+details.acc-card > .acc-body { padding: 16px 18px 18px; }
+details.acc-card > .acc-body > :first-child { margin-top: 0; }
+details.acc-card > .acc-body > p.small.muted:first-child { margin-top: 0; }
+details.acc-card:hover { border-color: var(--accent); }
+
+/* чипсы групп в конструкторе */
+.group-chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 0; }
+.group-chip {
+  display: inline-flex; align-items: center; gap: 6px;
+  padding: 6px 8px 6px 12px; border-radius: 999px;
+  background: var(--panel-2); border: 1px solid var(--line);
+  font-size: 13.5px; font-weight: 600;
+}
+.group-chip-x {
+  border: none; background: transparent; color: var(--muted);
+  cursor: pointer; font-size: 12px; line-height: 1; padding: 3px 5px; border-radius: 999px;
+}
+.group-chip-x:hover { background: rgba(239,68,68,.18); color: var(--bad); }
+
 @media (max-width: 860px) {
   .sidebar { display: none; }
   .bottom-nav { display: flex; }
