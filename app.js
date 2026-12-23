@@ -85,7 +85,8 @@ function seed() {
     examRenames: {},
     session: null,
     theme: 'dark',
-    groups: []
+    groups: [],
+    groupsAt: 0
   };
 }
 
@@ -136,6 +137,7 @@ function migrate() {
   if (state.examRenames === undefined) state.examRenames = {};
   if (!Array.isArray(state.groups)) state.groups = [];
   state.groups = state.groups.map(g => String(g || '').trim()).filter(Boolean);
+  if (state.groupsAt === undefined) state.groupsAt = 0;
   // доустановить поля у старых попыток экзаменов
   (state.examAttempts || []).forEach((a, i) => {
     if (a.id === undefined) a.id = 'at' + i + '_' + Math.random().toString(36).slice(2, 8);
@@ -559,13 +561,13 @@ function studentEnter(name, group) {
   render();
 }
 
-// Список доступных групп: заданные преподавателем в Конструкторе +
-// группы, которые уже есть у студентов (чтобы старые студенты не потерялись).
+// Список доступных групп: только то, что задал преподаватель в Конструкторе.
+// Раньше сюда ещё подмешивались группы из профилей студентов — из-за этого
+// удалённая группа «возвращалась» в список, как только её кто-то выбирал.
 function allGroups() {
   const out = [];
   const push = (v) => { const s = String(v || '').trim(); if (s && !out.includes(s)) out.push(s); };
   (state.groups || []).forEach(push);
-  (state.users || []).forEach(u => { if (u.role === 'student') push(u.group); });
   return out;
 }
 
@@ -581,6 +583,8 @@ function groupFieldHtml() {
 }
 
 // ----- Группы в Конструкторе -----
+// Изменения групп важны для всех устройств, поэтому отправляем их сразу
+// (flushShared), а не через отложенную запись.
 function addGroup() {
   const inp = document.getElementById('newGroupName');
   const v = String(inp && inp.value || '').trim();
@@ -588,7 +592,8 @@ function addGroup() {
   if (!Array.isArray(state.groups)) state.groups = [];
   if (state.groups.some(g => g.toLowerCase() === v.toLowerCase())) { toast('Такая группа уже есть', 'err'); return; }
   state.groups.push(v);
-  save();
+  state.groupsAt = Date.now();
+  save(); flushShared();
   toast('Группа добавлена', 'ok');
   renderScreen();
 }
@@ -598,7 +603,8 @@ function delGroup(index) {
   if (g === undefined) return;
   if (!confirm('Удалить группу «' + g + '»?')) return;
   state.groups.splice(index, 1);
-  save();
+  state.groupsAt = Date.now();
+  save(); flushShared();
   toast('Группа удалена', 'ok');
   renderScreen();
 }
@@ -610,7 +616,8 @@ function addGroupsFromStudents() {
     const g = String(u.group || '').trim();
     if (g && !state.groups.includes(g)) { state.groups.push(g); added++; }
   });
-  save();
+  if (added) state.groupsAt = Date.now();
+  save(); if (added) flushShared();
   toast(added ? ('Добавлено групп: ' + added) : 'Новых групп у студентов нет', added ? 'ok' : 'err');
   renderScreen();
 }

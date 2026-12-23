@@ -128,8 +128,26 @@
     }
     return out;
   }
+  // Список групп — отдельный «мировой» список, который ведёт преподаватель.
+  // У него своя метка времени groupsAt: побеждает та версия, которую меняли
+  // позже. Так и добавление, и УДАЛЕНИЕ групп гарантированно доходят до всех
+  // устройств (обычное слияние массивов «воскрешало» удалённые группы).
+  function pickGroups(local, remote) {
+    const la = Number((local && local.groupsAt) || 0);
+    const ra = Number((remote && remote.groupsAt) || 0);
+    const lGroups = (local && Array.isArray(local.groups)) ? local.groups : [];
+    const rGroups = (remote && Array.isArray(remote.groups)) ? remote.groups : [];
+    if (la > ra) return { groups: lGroups.slice(), groupsAt: la };
+    if (ra > la) return { groups: rGroups.slice(), groupsAt: ra };
+    // Метки равны (или обе отсутствуют — старые данные): берём версию из
+    // общей базы; если её нет — локальную.
+    if ((remote && Array.isArray(remote.groups))) return { groups: rGroups.slice(), groupsAt: ra };
+    return { groups: lGroups.slice(), groupsAt: la };
+  }
+
   function mergeStates(base, local, remote) {
     if (!remote) return local;
+    const gp = pickGroups(local, remote);
     // Нет базы сравнения (первое подключение устройства или сбой сети).
     // ВАЖНО: настройки (логотип, баннер, название, тема…) — МИРОВЫЕ,
     // их ведёт преподаватель, и они должны приходить из общей базы.
@@ -139,7 +157,7 @@
       const out = {};
       const keys = new Set([...Object.keys(local || {}), ...Object.keys(remote || {})]);
       for (const k of keys) {
-        if (k === 'session') continue;
+        if (k === 'session' || k === 'groups' || k === 'groupsAt') continue;
         const l = local ? local[k] : undefined;
         const r = remote ? remote[k] : undefined;
         if (Array.isArray(l) || Array.isArray(r)) {
@@ -153,12 +171,14 @@
           out[k] = (l !== undefined && l !== null && l !== '') ? l : r;
         }
       }
+      out.groups = gp.groups;
+      out.groupsAt = gp.groupsAt;
       return out;
     }
     const out = {};
     const keys = new Set([...Object.keys(base || {}), ...Object.keys(local || {}), ...Object.keys(remote || {})]);
     for (const k of keys) {
-      if (k === 'session') continue; // сессия — только локальная
+      if (k === 'session' || k === 'groups' || k === 'groupsAt') continue; // сессия — локальная; группы — по метке времени
       const b = base[k], l = local[k], r = remote[k];
       if (Array.isArray(l) || Array.isArray(b) || Array.isArray(r)) {
         out[k] = mergeArray(Array.isArray(b) ? b : [], Array.isArray(l) ? l : [], Array.isArray(r) ? r : []);
@@ -170,6 +190,8 @@
         out[k] = (r !== undefined ? r : l); // чужие изменения
       }
     }
+    out.groups = gp.groups;
+    out.groupsAt = gp.groupsAt;
     return out;
   }
 

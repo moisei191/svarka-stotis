@@ -545,16 +545,19 @@ details.acc-card:hover { border-color: var(--accent); }
 /* чипсы групп в конструкторе */
 .group-chips { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 0; }
 .group-chip {
-  display: inline-flex; align-items: center; gap: 6px;
-  padding: 6px 8px 6px 12px; border-radius: 999px;
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 6px 6px 6px 14px; border-radius: 999px;
   background: var(--panel-2); border: 1px solid var(--line);
-  font-size: 13.5px; font-weight: 600;
+  font-size: 14px; font-weight: 600;
 }
 .group-chip-x {
-  border: none; background: transparent; color: var(--muted);
-  cursor: pointer; font-size: 12px; line-height: 1; padding: 3px 5px; border-radius: 999px;
+  border: 1px solid rgba(239,68,68,.35); background: rgba(239,68,68,.10); color: var(--bad);
+  cursor: pointer; font-size: 14px; font-weight: 700; line-height: 1;
+  width: 30px; height: 30px; min-width: 30px; border-radius: 999px;
+  display: inline-flex; align-items: center; justify-content: center;
+  touch-action: manipulation;
 }
-.group-chip-x:hover { background: rgba(239,68,68,.18); color: var(--bad); }
+.group-chip-x:hover { background: rgba(239,68,68,.28); }
 
 @media (max-width: 860px) {
   .sidebar { display: none; }
