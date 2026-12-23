@@ -214,6 +214,8 @@ function flushShared() {
 
 let sharedSaving = false;   // идёт запись в общую базу
 let sharedDirty = false;    // за время записи появились новые локальные изменения
+let sharedRetryTimer = null;     // повтор записи после обрыва сети
+let sharedFailCount = 0;         // сколько попыток подряд не удалось
 let lastSync = { ts: 0, ok: null, error: '', bytes: 0 };
 
 function syncInfoText() {
@@ -261,6 +263,8 @@ async function pushShared() {
       const merged = A.mergeStates(sharedBase, snapshot, remote);
       await A.writeState(merged);
       lastSync = { ts: Date.now(), ok: true, error: '', bytes };
+      sharedFailCount = 0;
+      if (sharedRetryTimer) { clearTimeout(sharedRetryTimer); sharedRetryTimer = null; }
       rememberSharedBase(merged);
 
       // Пока шла запись, пользователь мог что-то изменить (например, загрузить логотип).
@@ -277,6 +281,14 @@ async function pushShared() {
   } catch (e) {
     lastSync = { ts: Date.now(), ok: false, error: (e && e.message) || String(e), bytes: JSON.stringify(state).length };
     if (e && e.message) console.error('Supabase save:', e.message);
+    // Сеть до Supabase нестабильна: обрыв не должен терять изменения.
+    // Повторяем запись с нарастающей паузой (до 6 попыток).
+    sharedFailCount++;
+    if (sharedFailCount <= 6 && A.enabled()) {
+      const delay = Math.min(30000, 1500 * Math.pow(1.7, sharedFailCount - 1));
+      if (sharedRetryTimer) clearTimeout(sharedRetryTimer);
+      sharedRetryTimer = setTimeout(() => { sharedRetryTimer = null; pushShared(); }, delay);
+    }
   }
   finally { sharedSaving = false; updateSyncInfo(); }
 }
@@ -304,6 +316,9 @@ async function pullShared() {
     const merged = A.mergeStates(sharedBase, mySnapshot, remote);
     const changed = JSON.stringify(merged) !== JSON.stringify(mySnapshot);
     rememberSharedBase(remote);
+    // Если локальные изменения (например, добавленные группы) не дошли до базы
+    // из-за обрыва сети — досылаем их (самовосстановление синхронизации).
+    if (JSON.stringify(merged) !== JSON.stringify(remote)) scheduleSharedSave();
     if (changed) {
       const sess = state.session;
       state = JSON.parse(JSON.stringify(merged));
@@ -314,8 +329,26 @@ async function pullShared() {
       const ae = document.activeElement;
       const typing = ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName || '');
       const modalOpen = !document.getElementById('modalBg')?.hidden;
-      // Важно: render() перерисовывает и меню — там тоже логотип (он мог измениться)
-      if (!typing && !modalOpen) { if (currentUser()) render(); else renderAuth(); }
+      // На экране входа список групп мог измениться (преподаватель добавил
+      // группы на другом устройстве). Перерисовываем экран входа, даже если
+      // фокус сейчас в поле ввода (иначе новые группы не появятся в списке).
+      // Но если пользователь уже что-то выбрал в списке групп — не сбрасываем.
+      const onAuth = !currentUser();
+      if (onAuth) {
+        const sel = document.getElementById('stGroup');
+        const curGroup = sel ? sel.value : '';
+        const nameVal = document.getElementById('stName')?.value || '';
+        if (JSON.stringify(merged.groups || []) !== JSON.stringify(mySnapshot.groups || [])) {
+          renderAuth();
+          try {
+            if (nameVal) document.getElementById('stName').value = nameVal;
+            const sel2 = document.getElementById('stGroup');
+            if (sel2 && curGroup) sel2.value = curGroup;
+          } catch (e) {}
+        }
+      } else if (!typing && !modalOpen) {
+        render();
+      }
     }
   } catch (e) {}
 }

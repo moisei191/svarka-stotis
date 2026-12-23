@@ -76,14 +76,15 @@
     if (!c) return null;
     // UPSERT: надёжно создаёт строку, если её ещё нет, и обновляет существующую.
     // (PATCH по несуществующей строке возвращает 204, но ничего не пишет!)
-    const res = await fetchRetry(c.url + '/rest/v1/app_state?on_conflict=key', {
+    // upsert идемпотентен, поэтому используем параллельные попытки с повторами:
+    // сеть до Supabase периодически обрывает соединение, а одиночная запись
+    // из-за этого терялась (группы/настройки не доходили до других устройств).
+    await fetchRace(c.url + '/rest/v1/app_state?on_conflict=key', {
       method: 'POST',
       headers: { ...H(c), 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
       body: JSON.stringify({ key: 'state', value }),
-      // при обрыве запрос можно повторить: upsert идемпотентен
       keepalive: false
-    }, 4);
-    if (!res.ok) throw new Error('Supabase write: ' + res.status);
+    });
     return true;
   }
 
