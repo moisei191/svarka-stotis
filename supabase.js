@@ -39,11 +39,14 @@
   }
 
   // Запрос с повторами: только последовательно, с нарастающей паузой.
-  async function request(url, opts = {}, tries = 3) {
+  // ВАЖНО: запись в Supabase из браузера может идти 7–20 секунд (медленная
+  // отдача сети), поэтому для неё даём большой таймаут (25 с), иначе мы сами
+  // обрывали успешную запись. Чтение обычно быстрое (0.2–1 с) — 8 с хватает.
+  async function request(url, opts = {}, tries = 3, timeout = 8000) {
     let lastErr;
     for (let i = 0; i < tries; i++) {
       try {
-        const res = await fetchT(url, opts);
+        const res = await fetchT(url, opts, timeout);
         if (res.status >= 500 || res.status === 429) { lastErr = new Error('HTTP ' + res.status); }
         else return res;   // 2xx/3xx/4xx — ответ получен (4xx не повторяем)
       } catch (e) { lastErr = e; }
@@ -83,7 +86,7 @@
       headers: { ...H(c), 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
       body,
       keepalive: false
-    }, 4), true);
+    }, 3, 25000), true);   // запись может идти 7–20 с — таймаут 25 с
     if (!res.ok) throw new Error('Supabase write: ' + res.status);
     return true;
   }
