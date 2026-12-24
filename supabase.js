@@ -65,23 +65,27 @@
   async function readState() {
     const c = cfg();
     if (!c) return null;
-    // Чтение полного состояния (~12–15 КБ). На медленной сети телефона один
-    // запрос может висеть. Читаем «наперегонки»: обычный вариант (заголовки) и
-    // вариант с apikey в адресе (без CORS-preflight, стартует через 2 с).
-    // Первый успешный побеждает. Раньше чтение шло одним запросом в очереди и
-    // могло блокировать запись студентских данных.
+    // Чтение полного состояния (~4–12 КБ). На медленной сети телефона один
+    // запрос может висеть, поэтому читаем «наперегонки» (два одинаковых GET
+    // с зазором 2 с, первый успешный побеждает) — как у групп.
+    //
+    // ВАЖНО: при обрыве сети race() выбрасывает исключение, и его НЕЛЬЗЯ
+    // глотать и превращать в null. Приложение считает null признаком «база
+    // пуста» и тогда записывает локальное состояние ПОВЕРХ базы — так можно
+    // стереть чужие данные (это и происходило: база теряла преподавателя,
+    // папки, логотип и ответы студентов). Поэтому здесь null возвращаем
+    // ТОЛЬКО когда сервер честно ответил 200 с пустым списком строк.
     const url = c.url + '/rest/v1/app_state?key=eq.state&select=value';
-    try {
-      const res = await race(url, [
-        { url, opts: { headers: H(c) }, delay: 0 },
-        { url: url + '&apikey=' + encodeURIComponent(c.key), opts: {}, delay: 2000 }
-      ], 20000);
-      if (!res.ok) return null;
-      let rows = [];
-      try { rows = JSON.parse(res.text || '[]'); } catch (e) {}
-      if (!rows.length) return null;
-      return rows[0].value;
-    } catch (e) { return null; }
+    const opts = { headers: H(c) };
+    const res = await race(url, [
+      { url, opts, delay: 0 },
+      { url, opts, delay: 2000 }
+    ], 20000);
+    if (!res.ok) throw new Error('Supabase read: ' + res.status);
+    let rows = [];
+    try { rows = JSON.parse(res.text || '[]'); } catch (e) {}
+    if (!rows.length) return null;
+    return rows[0].value;
   }
 
   async function writeState(value) {
