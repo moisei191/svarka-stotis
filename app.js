@@ -80,6 +80,7 @@ function seed() {
     hiddenMetals: [],
     examAttempts: [],
     examIssued: [],
+    feedback: [],
     lockedExamFolders: [],
     hiddenExams: [],
     examRenames: {},
@@ -132,6 +133,7 @@ function migrate() {
   if (state.hiddenMetals === undefined) state.hiddenMetals = [];
   if (state.examAttempts === undefined) state.examAttempts = [];
   if (state.examIssued === undefined) state.examIssued = [];
+  if (state.feedback === undefined) state.feedback = [];
   if (state.lockedExamFolders === undefined) state.lockedExamFolders = [];
   if (state.hiddenExams === undefined) state.hiddenExams = [];
   if (state.examRenames === undefined) state.examRenames = {};
@@ -2943,18 +2945,34 @@ function screenFeedback(u) {
       <label class="field">Сообщение</label>
       <textarea id="fbBody" rows="6" placeholder="Ваш вопрос или комментарий…"></textarea>
       <div class="row mt">
-        <button class="btn primary" onclick="sendFeedback()">Отправить на E-mail</button>
+        <button class="btn primary" onclick="sendFeedback()">📨 Отправить преподавателю</button>
         <button class="btn ghost" onclick="copyEmail()">Копировать адрес</button>
       </div>
-      <p class="small muted mt">Отправится через почтовый клиент на: <b>${esc(email)}</b> (или по SMS преподавателю).</p>
+      <p class="small muted mt">Сообщение сохранится в журнале преподавателя. При необходимости можно продублировать на почту: <b>${esc(email)}</b>.</p>
     </div>`;
 }
 function sendFeedback() {
-  const s = encodeURIComponent($('#fbSubject').value || 'Вопрос по сварке');
-  const b = encodeURIComponent($('#fbBody').value || '');
-  const email = state.settings.teacherEmail;
-  window.location.href = `mailto:${email}?subject=${s}&body=${b}`;
-  toast('Открываю почтовый клиент…', 'ok');
+  const s = String($('#fbSubject')?.value || '').trim();
+  const b = String($('#fbBody')?.value || '').trim();
+  if (!b) { toast('Напишите сообщение', 'err'); return; }
+  const u = currentUser();
+  // Сохраняем сообщение в общую базу — преподаватель увидит его в «Анализ студентов».
+  state.feedback = state.feedback || [];
+  state.feedback.push({
+    id: uid(),
+    userId: u ? u.id : '',
+    studentName: u ? u.name : '',
+    group: u ? (u.group || '') : '',
+    subject: s || 'Без темы',
+    body: b,
+    ts: Date.now()
+  });
+  save();
+  flushShared();
+  $('#fbSubject').value = '';
+  $('#fbBody').value = '';
+  toast('Сообщение отправлено преподавателю', 'ok');
+  sparks();
 }
 function copyEmail() {
   navigator.clipboard?.writeText(state.settings.teacherEmail).then(() => toast('Адрес скопирован', 'ok'));
@@ -3452,6 +3470,88 @@ function gradeBadge(g) {
 /* ============================================================
    ADMIN / SETTINGS
    ============================================================ */
+// Лента результатов обучения и ежедневных заданий (сводно по студентам).
+function feedResultsHtml() {
+  const rs = (state.results || []).slice().reverse();
+  if (!rs.length) return '<p class="muted">Результатов пока нет — студенты ещё не выполняли задания.</p>';
+  // группируем по студенту: последний срез активности
+  const byUser = {};
+  rs.forEach(r => {
+    if (r.folderId === 'daily') return; // ежедневные покажем отдельной строкой ниже
+    const uname = studentName(r.userId);
+    if (!byUser[uname]) byUser[uname] = { correct: 0, total: 0, count: 0, ts: 0, group: studentGroup(r.userId) };
+    byUser[uname].correct += r.correct;
+    byUser[uname].total += r.total;
+    byUser[uname].count++;
+    byUser[uname].ts = Math.max(byUser[uname].ts, r.ts);
+  });
+  const dailyRows = (state.results || []).filter(r => r.folderId === 'daily').slice().reverse();
+  const rows = Object.entries(byUser)
+    .sort((a, b) => b[1].ts - a[1].ts)
+    .map(([name, s]) => {
+      const pct = s.total ? Math.round(s.correct / s.total * 100) : 0;
+      return `<div class="item">
+        <div class="ico-lg doc">${pct >= state.settings.passRatio * 100 ? '✅' : '📘'}</div>
+        <div class="grow">
+          <div class="t">${esc(name)}${s.group ? ' · ' + esc(s.group) : ''}</div>
+          <div class="d">выполнено заданий: ${s.count} · правильных: ${s.correct}/${s.total} (${pct}%)</div>
+        </div>
+        <button class="btn ghost sm" onclick="gotoAnalytics()">Показать в списке</button>
+      </div>`;
+    }).join('');
+
+  const daily = dailyRows.length ? `
+    <div class="mt" style="border-top:1px solid var(--line); padding-top:8px">
+      <div class="small muted mb" style="font-weight:600">⭐ Ежедневные задания</div>
+      ${dailyRows.slice(0, 30).map(r => `<div class="item">
+        <div class="ico-lg">⭐</div>
+        <div class="grow"><div class="t">${esc(studentName(r.userId))}${studentGroup(r.userId) ? ' · ' + esc(studentGroup(r.userId)) : ''}</div>
+        <div class="d">${esc(r.title || 'Ежедневное задание')} · ${new Date(r.ts).toLocaleString('ru-RU')}</div></div>
+        <span class="badge ok">${r.correct}/${r.total}</span>
+      </div>`).join('')}
+    </div>` : '';
+
+  return `<div class="list">${rows}</div>${daily}`;
+}
+
+// Лента сообщений обратной связи (свежие сверху).
+function feedFeedbackHtml() {
+  const fb = (state.feedback || []).slice().reverse();
+  if (!fb.length) return '<p class="muted">Сообщений пока нет.</p>';
+  return `<div class="list mt">
+    ${fb.slice(0, 40).map(m => `
+      <div class="item">
+        <div class="ico-lg doc">💬</div>
+        <div class="grow">
+          <div class="t">${esc(m.studentName || 'Студент')}${m.group ? ' · ' + esc(m.group) : ''} — ${esc(m.subject || 'Без темы')}</div>
+          <div class="d">${esc(m.body || '')}</div>
+          <div class="small muted">${new Date(m.ts).toLocaleString('ru-RU')}</div>
+        </div>
+        <button class="btn danger sm" onclick="delFeedback('${escapeAttr(m.id)}')">🗑</button>
+      </div>`).join('')}
+  </div>`;
+}
+
+function studentName(userId) {
+  const u = state.users.find(x => x.id === userId);
+  return u ? u.name : 'Студент';
+}
+function studentGroup(userId) {
+  const u = state.users.find(x => x.id === userId);
+  return u ? (u.group || '') : '';
+}
+function delFeedback(id) {
+  state.feedback = (state.feedback || []).filter(m => m.id !== id);
+  save();
+  flushShared();
+  renderScreen();
+}
+function gotoAnalytics() {
+  view = 'analytics';
+  renderNav();
+  renderScreen();
+}
+
 function screenAnalytics() {
   const students = state.users.filter(u => u.role === 'student').sort((a, b) => a.name.localeCompare(b.name, 'ru'));
   const courses = rootFolders();
@@ -3493,6 +3593,16 @@ function screenAnalytics() {
               <button class="btn primary sm" onclick="viewExamAnswer('${escapeAttr(a.id)}')">👁 Просмотреть</button>
             </div>`).join('')}
         </div>` : '<p class="muted">Ответов пока нет.</p>'}
+    </div>
+
+    <div class="card mb">
+      <h3>📚 Результаты обучения и ежедневных заданий</h3>
+      ${feedResultsHtml()}
+    </div>
+
+    <div class="card mb">
+      <h3>💬 Обратная связь от студентов</h3>
+      ${feedFeedbackHtml()}
     </div>
 
     <div class="card mb">
@@ -4117,6 +4227,8 @@ window.zoomSafetyImage = zoomSafetyImage;
 window.sendChat = sendChat;
 window.sendFeedback = sendFeedback;
 window.copyEmail = copyEmail;
+window.delFeedback = delFeedback;
+window.gotoAnalytics = gotoAnalytics;
 window.startExam = startExam;
 window.examGoAnswer = examGoAnswer;
 window.examBackToTicket = examBackToTicket;
