@@ -146,6 +146,12 @@
   // Диагностика последнего чтения групп (что и почему не пришло) — показывается
   // пользователю на экране входа, чтобы понять причину (сеть/ошибка сервера).
   let gDiag = { at: 0, ok: null, err: '', ms: 0 };
+  // «Автомат» для Supabase: если база несколько раз подряд не ответила, на
+  // время (SKIP_MS) НЕ тратим 5-сек таймаут каждые 3 с опроса — читаем сразу
+  // резервный канал. Периодически пробуем базу снова.
+  let sbSkipUntil = 0;
+  let sbFailCount = 0;
+  const SB_SKIP_MS = 60000;
   function humanErr(e) {
     const n = String((e && (e.name || e.message)) || e || '');
     if (n === 'AbortError' || /abort/i.test(n)) return 'таймаут (сеть не отвечает)';
@@ -154,86 +160,105 @@
   }
   // Запасной канал: groups.json в этом же репозитории. Телефоны, чья сеть не
   // пропускает прямой доступ к Supabase, читают список групп отсюда.
-  // Читаем с raw.githubusercontent.com (CDN Fastly): он отдаёт обновлённый файл
-  // за ~2 с (с cache-buster'ом), тогда как GitHub Pages кэширует до 10 минут.
-  // Это другой origin, поэтому Service Worker приложения его не перехватывает.
-  // Обновляет файл фоновый «наблюдатель» на компьютере преподавателя
-  // (watch_groups.cjs): он пишет свежий groups.json через GitHub Contents API
-  // сразу после изменения группы.
+  //
+  // Проблема свежести: raw.githubusercontent.com и GitHub Pages кэшируются CDN
+  // (до 5–10 минут), и query-параметр их кэш НЕ сбрасывает надёжно. Единственный
+  // гарантированно свежий канал — Contents API GitHub (api.github.com, читает
+  // файл прямо из git), но у него лимит 60 запросов/час на IP анонимно.
+  // Поэтому: основной опрос идёт по raw (дешёвый, без лимита), а раз в 60 с —
+  // «контрольный» запрос к api.github.com; берём тот список, у которого новее
+  // метка at. Так новая группа видна телефону за секунды (raw обычно свеж после
+  // push), а если CDN задержал кэш — подстраховывает api.github.com.
   const GROUPS_RAW = 'https://raw.githubusercontent.com/moisei191/svarka-stotis/main/groups.json';
-  async function readGroupsJson() {
+  const GROUPS_API = 'https://api.github.com/repos/moisei191/svarka-stotis/contents/groups.json';
+  let lastApiCheck = 0;   // время последнего обращения к api.github.com (мс)
+  const API_CHECK_MS = 60000;  // 1 раз/мин на устройство: всегда свежий список в пределах минуты, при этом не исчерпываем лимит GitHub-API (60/час).
+
+  async function fetchGroupsJson(url, timeoutMs, rawMedia) {
     try {
       const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 15000);
-      // cache-buster + no-store: обходит и кэш браузера, и CDN-кэш (Fastly
-      // считает каждый новый URL отдельным запросом).
-      const res = await fetch(GROUPS_RAW + '?_=' + Date.now(), { signal: ctrl.signal, cache: 'no-store', mode: 'cors' });
+      const t = setTimeout(() => ctrl.abort(), timeoutMs);
+      const headers = {};
+      // Contents API без спец-заголовка отдаёт JSON-обёртку с base64.
+      // С Accept raw-media он возвращает само содержимое файла.
+      if (rawMedia) headers['Accept'] = 'application/vnd.github.raw+json';
+      const res = await fetch(url + (url.includes('?') ? '&' : '?') + '_=' + Date.now(), { signal: ctrl.signal, cache: 'no-store', mode: 'cors', headers });
       const txt = await res.text();
       clearTimeout(t);
       if (!res.ok) return null;
       const v = JSON.parse(txt);
       if (!v || !Array.isArray(v.groups)) return null;
-      const g = v.groups.map(x => String(x || '').trim()).filter(Boolean);
-      return { groups: g, at: Number(v.at || 0) };
-    } catch (e) {
-      // Крайний случай: raw недоступен — пробуем тот же файл на Pages.
-      try {
-        const ctrl = new AbortController();
-        const t = setTimeout(() => ctrl.abort(), 12000);
-        const res = await fetch('./groups.json?_=' + Date.now(), { signal: ctrl.signal, cache: 'no-store' });
-        const txt = await res.text();
-        clearTimeout(t);
-        if (!res.ok) return null;
-        const v = JSON.parse(txt);
-        if (!v || !Array.isArray(v.groups)) return null;
-        const g = v.groups.map(x => String(x || '').trim()).filter(Boolean);
-        return { groups: g, at: Number(v.at || 0) };
-      } catch (e2) { return null; }
+      return { groups: v.groups.map(x => String(x || '').trim()).filter(Boolean), at: Number(v.at || 0) };
+    } catch (e) { return null; }
+  }
+
+  async function readGroupsJson() {
+    // Два запроса параллельно: raw (всегда) и api.github.com (раз в 60 с).
+    const jobs = [fetchGroupsJson(GROUPS_RAW, 12000)];
+    let apiGet = null;
+    if (Date.now() - lastApiCheck >= API_CHECK_MS) {
+      lastApiCheck = Date.now();
+      apiGet = fetchGroupsJson(GROUPS_API, 12000, true);
+      jobs.push(apiGet);
     }
+    const results = await Promise.all(jobs);
+    const raw = results[0];
+    const api = apiGet ? results[1] : null;
+    // Берём свежий по метке at; если api доступен — он источник истины.
+    if (api && (!raw || api.at >= raw.at)) return api;
+    if (raw) return raw;
+    if (api) return api;
+    // Крайний случай: raw недоступен — пробуем тот же файл на Pages.
+    return await fetchGroupsJson('./groups.json', 10000);
+  }
+
+  // Принудительно свежее чтение резервного канала: сбрасываем троттлинг и
+  // спрашиваем api.github.com напрямую (читает из git, без CDN-кэша). Для
+  // кнопки «Обновить» и при входе в приложение.
+  async function readGroupsJsonFresh() {
+    lastApiCheck = 0;
+    return readGroupsJson();
   }
 
   async function readGroups() {
     const c = cfg();
     const t0 = Date.now();
-    // Запускаем оба канала ПАРАЛЛЕЛЬНО и берём первый успешный:
-    //  • Supabase — источник истины (на компьютере отвечает за ~0,3 с);
-    //  • groups.json (raw.githubusercontent.com) — запасной канал для телефонов,
-    //    у которых сеть не пропускает прямой путь до Supabase (отвечает за ~2 с).
-    // Supabase-ветку НЕ ставим в сериализующую очередь light(): на телефоне
-    // такие чтения висят и копились бы в очереди, забивая соединения. Вместо
-    // этого — один короткий прямой GET с таймаутом 8 с; параллельно идёт резерв.
-    let first = null;
-    await new Promise((resolve) => {
-      let pending = c ? 2 : 1;
-      const done = (r) => {
-        if (first !== null) return;
-        if (r) { first = r; resolve(); return; }
-        if (--pending === 0) resolve();
-      };
-      if (c) {
+    // Supabase — источник истины. Сначала пробуем его с КОРОТКИМ таймаутом
+    // (когда база доступна, она отвечает за ~0,3 с). Не ставим в очередь
+    // light(): на телефоне прямые чтения Supabase виснут, и в очереди они
+    // копились бы, забивая соединения. Если база не отвечает быстро — читаем
+    // резерв. Если база не отвечает несколько раз подряд — на время (60 с)
+    // вообще её не дёргаем, чтобы не тратить таймаут на каждый опрос.
+    if (c && Date.now() >= sbSkipUntil) {
+      try {
         const base = c.url + '/rest/v1/app_state?key=eq.groups&select=value';
         const ctrl = new AbortController();
-        const t = setTimeout(() => ctrl.abort(), 8000);
-        fetch(base, { headers: H(c), signal: ctrl.signal, cache: 'no-store' })
-          .then((res) => res.text().then((text) => ({ status: res.status, ok: res.ok, text })))
-          .then((r) => {
-            clearTimeout(t);
-            if (!r.ok) return done(null);
-            let rows = [];
-            try { rows = JSON.parse(r.text || '[]'); } catch (e) {}
-            const v = rows[0] && rows[0].value;
-            if (v && Array.isArray(v.groups)) {
-              done({ groups: v.groups.map(x => String(x || '').trim()).filter(Boolean), at: Number(v.at || 0), src: 'supabase' });
-            } else done(null);
-          })
-          .catch(() => { clearTimeout(t); done(null); });
+        const t = setTimeout(() => ctrl.abort(), 3000);
+        const res = await fetch(base, { headers: H(c), signal: ctrl.signal, cache: 'no-store' });
+        const text = await res.text();
+        clearTimeout(t);
+        if (res.ok) {
+          let rows = [];
+          try { rows = JSON.parse(text || '[]'); } catch (e) {}
+          const v = rows[0] && rows[0].value;
+          if (v && Array.isArray(v.groups)) {
+            sbFailCount = 0;
+            gDiag = { at: Date.now(), ok: true, src: 'supabase', err: '', ms: Date.now() - t0 };
+            return { groups: v.groups.map(x => String(x || '').trim()).filter(Boolean), at: Number(v.at || 0), src: 'supabase' };
+          }
+        }
+        sbFailCount++;
+        if (sbFailCount >= 3) { sbSkipUntil = Date.now() + SB_SKIP_MS; sbFailCount = 0; }
+      } catch (e) {
+        sbFailCount++;
+        if (sbFailCount >= 3) { sbSkipUntil = Date.now() + SB_SKIP_MS; sbFailCount = 0; }
       }
-      readGroupsJson().then((fb) => done(fb ? { groups: fb.groups, at: fb.at, src: 'site' } : null));
-    });
-
-    if (first) {
-      gDiag = { at: Date.now(), ok: true, src: first.src, err: '', ms: Date.now() - t0 };
-      return first;
+    }
+    // Резервный канал groups.json (raw + контрольный api.github.com).
+    const fb = await readGroupsJson();
+    if (fb) {
+      gDiag = { at: Date.now(), ok: true, src: 'site', err: '', ms: Date.now() - t0 };
+      return { groups: fb.groups, at: fb.at, src: 'site' };
     }
     gDiag = { at: Date.now(), ok: false, err: 'база и резерв не ответили', ms: Date.now() - t0 };
     return null;
@@ -405,5 +430,5 @@
   // Диагностика сетевого слоя (для отладки синхронизации)
   function debug() { return { busy, queue: queue.length }; }
 
-  window.SupabaseAdapter = { enabled, readState, writeState, readGroups, writeGroups, groupsDiag, mergeWrite, mergeStates, listAnswers, insertAnswer, debug };
+  window.SupabaseAdapter = { enabled, readState, writeState, readGroups, readGroupsJsonFresh, writeGroups, groupsDiag, mergeWrite, mergeStates, listAnswers, insertAnswer, debug };
 })();

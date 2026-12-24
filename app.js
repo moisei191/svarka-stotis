@@ -812,7 +812,9 @@ async function syncGroupsLight(force) {
 }
 
 async function syncGroupsLightInner(A, force) {
-  const lg = await A.readGroups();
+  // Принудительное обновление читает резервный канал свежо (мимо CDN-кэша),
+  // обычный опрос — обычным readGroups (что быстрее).
+  const lg = force && A.readGroupsJsonFresh ? await A.readGroupsJsonFresh() : await A.readGroups();
   if (!lg || !Array.isArray(lg.groups)) { updateGroupsSyncInfo(); return false; }
   const at = Number(lg.at || 0);
   const localGroups = (state.groups || []).map(x => String(x || '').trim()).filter(Boolean);
@@ -822,6 +824,16 @@ async function syncGroupsLightInner(A, force) {
   // Свои неотправленные изменения не трогаем — вдруг это ещё не ушло в базу.
   const ownEdit = !force && (groupsDirtyNow() || groupsSyncRunning);
   if (ownEdit) { updateGroupsSyncInfo(); return false; }
+  // Защита от отката: резервный канал (CDN) может отдать УСТАРЕВШИЙ список
+  // с более старой меткой at. Не применяем его поверх более свежего —
+  // иначе только что добавленная/удалённая группа «откатится» на телефоне.
+  // Обе метки пишет один и тот же источник (устройство, менявшее группы),
+  // поэтому их сравнение корректно.
+  const localAt = Number(state.groupsAt || 0);
+  if (!force && localAt > 0 && at > 0 && at < localAt) {
+    updateGroupsSyncInfo();
+    return false;
+  }
   if (JSON.stringify(lg.groups) === JSON.stringify(localGroups)) {
     state.groupsAt = at;
     try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
@@ -860,27 +872,10 @@ async function refreshGroupsNow() {
   toast('Обновляем список групп…', 'ok');
   // Если сейчас идёт обычный опрос — дождёмся его завершения.
   for (let i = 0; i < 40 && syncGroupsLight._busy; i++) await new Promise(r => setTimeout(r, 500));
-  let ok = false;
-  for (let i = 0; i < 3 && !ok; i++) {
-    const lg = await A.readGroups();
-    if (lg && Array.isArray(lg.groups)) {
-      const changed = JSON.stringify(lg.groups) !== JSON.stringify((state.groups || []).map(x => String(x || '').trim()).filter(Boolean))
-        || Number(lg.at || 0) !== Number(state.groupsAt || 0);
-      if (changed) {
-        state.groups = lg.groups.slice();
-        state.groupsAt = Number(lg.at || 0);
-        try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
-        if (!currentUser()) renderAuth(); else renderScreen();
-        ok = true;
-        break;
-      }
-      ok = true; break;
-    }
-    await new Promise(r => setTimeout(r, 1500));
-  }
+  const changed = await syncGroupsLight(true);
   updateGroupsSyncInfo();
-  if (ok) toast('Список групп обновлён', 'ok');
-  else toast('Нет связи с общей базой — попробуйте ещё раз', 'err');
+  if (changed) toast('Список групп обновлён', 'ok');
+  else toast('Список уже актуальный или база недоступна', 'err');
 }
 function addGroup() {
   const inp = document.getElementById('newGroupName');
