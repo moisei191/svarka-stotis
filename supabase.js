@@ -100,17 +100,25 @@
   // общую очередь за записью всего состояния (readState + writeState могут
   // идти десятки секунд и повторяться) — и на телефоне нажатие «Добавить»/
   // «Удалить» ждало эту запись минуту, казалось, что кнопки не работают.
-  let lightChain = Promise.resolve();
-  function light(task) {
-    const p = lightChain.then(task, task);
-    lightChain = p.then(() => {}, () => {});
+  // ВАЖНО (замеры на реальной сети): чтение занимает 0.5–21 с, а запись —
+  // 20–45 с. Поэтому здесь большие таймауты и отдельные цепочки для чтения
+  // и записи: долгая запись не должна блокировать опрос изменений.
+  let readChain = Promise.resolve();
+  let writeChain = Promise.resolve();
+  function light(task, kind) {
+    const prev = kind === 'w' ? writeChain : readChain;
+    const p = prev.then(task, task);
+    const next = p.then(() => {}, () => {});
+    if (kind === 'w') writeChain = next; else readChain = next;
     return p;
   }
   async function readGroups() {
     const c = cfg();
     if (!c) return null;
     try {
-      const res = await light(() => request(c.url + '/rest/v1/app_state?key=eq.groups&select=value', { headers: H(c) }, 2, 6000));
+      // Одна попытка 15 с: повтор делает опрос (раз в 6 с), а не эта функция —
+      // иначе таймауты складывались бы и телефон долго ждал.
+      const res = await light(() => request(c.url + '/rest/v1/app_state?key=eq.groups&select=value', { headers: H(c) }, 1, 15000), 'r');
       if (!res.ok) return null;
       const rows = JSON.parse(res.text || '[]');
       const v = rows[0] && rows[0].value;
@@ -122,12 +130,14 @@
     const c = cfg();
     if (!c) return false;
     try {
+      // Одна попытка 30 с: запись с этой сети идёт 20–45 с. Повтор делает
+      // runGroupsSync (каждые 5 с) с новой меткой времени.
       const res = await light(() => request(c.url + '/rest/v1/app_state?on_conflict=key', {
         method: 'POST',
         headers: { ...H(c), 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
         body: JSON.stringify({ key: 'groups', value: { groups: groups || [], at: Number(at) || Date.now() } }),
         keepalive: false
-      }, 2, 12000));
+      }, 1, 30000), 'w');
       return !!res.ok;
     } catch (e) { return false; }
   }

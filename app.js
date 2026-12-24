@@ -348,15 +348,21 @@ async function pushShared() {
 
 // Периодическая синхронизация: свежие данные преподавателя/студентов
 let sharedPollTimer = null;
+let groupsPollTimer = null;
 function startSharedPolling() {
   if (sharedPollTimer) return;
   sharedPollTimer = setInterval(async () => {
     if (document.hidden) return;
-    // Лёгкая подтяжка групп (маленький запрос) — работает даже когда
-    // полное состояние прочитать не удаётся (слабый/медленный интернет).
-    try { await syncGroupsLight(); } catch (e) {}
     await pullShared();
   }, 15000);
+  // Группы (маленькая строка ~150 байт) опрашиваем чаще — раз в 6 секунд.
+  // Так изменения с другого устройства появляются на телефоне быстрее.
+  if (!groupsPollTimer) {
+    groupsPollTimer = setInterval(() => {
+      if (document.hidden) return;
+      try { syncGroupsLight().catch(() => {}); } catch (e) {}
+    }, 6000);
+  }
 }
 
 let sharedPulling = false;   // уже идёт чтение общей базы (не наслаиваем опросы)
@@ -367,7 +373,7 @@ async function pullShared() {
   if (sharedSaving || sharedPulling) return;
   // Пока группы ещё не дошли до базы — не подтягиваем старое состояние,
   // иначе оно затрёт только что добавленные/удалённые группы на экране.
-  if (groupsSyncRunning || groupsPending.length) return;
+  if (groupsSyncRunning || groupsDirty) return;
   sharedPulling = true;
   try {
     await pullSharedInner();
@@ -634,8 +640,7 @@ function groupFieldHtml() {
 //     из общей базы и записывается отдельной маленькой строкой key='groups';
 //  3) основное состояние тоже обновляется (flushShared) — но уже без
 //     задержки интерфейса.
-const groupsPending = [];   // операции, которые ещё не дошли до базы
-
+// Мгновенное локальное применение операции (без ожидания сети).
 function applyGroupOp(list, op) {
   const arr = (list || []).map(x => String(x || '').trim()).filter(Boolean);
   if (!op) return { list: arr, changed: false };
@@ -669,10 +674,12 @@ function groupsLocalApply(op) {
 }
 
 let groupsSyncRunning = false;
+let groupsDirty = false;                 // есть локальные изменения, ещё не доставленные в базу
 let groupsRetryTimer = null;
 let groupsSyncState = { ok: null, ts: 0 };   // для надписи о состоянии отправки
 
 function groupsSyncText() {
+  if (groupsSyncRunning) return '⏳ Отправляем группы в базу…';
   if (!groupsSyncState.ts) return 'Группы отправляются в общую базу автоматически.';
   const d = new Date(groupsSyncState.ts);
   const hh = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0') + ':' + String(d.getSeconds()).padStart(2, '0');
@@ -683,74 +690,70 @@ function updateGroupsSyncInfo() {
   if (el) el.textContent = groupsSyncText();
 }
 
-// Ставит операцию в очередь и запускает фоновую отправку (не ждём).
-function queueGroupsSync(op) {
-  groupsPending.push(op);
+// Ставит изменение в очередь и запускает фоновую отправку (не ждём).
+function queueGroupsSync() {
+  groupsDirty = true;
   runGroupsSync();
 }
 
-// Фоновая отправка: берём СВЕЖИЙ список из базы, применяем к нему ВСЕ
-// ожидающие операции и пишем результат. Если связи нет — повторяем позже.
+// Фоновая отправка. Пишем СРАЗУ наш список с меткой времени (без лишнего
+// чтения перед записью — на этой сети оно отнимало до 20 с). Побеждает тот,
+// кто изменил позже (Last-Write-Wins), поэтому добавление и удаление доходят.
+// При обрыве/таймауте — повтор с новой меткой (операция не теряется).
 async function runGroupsSync() {
   if (groupsSyncRunning) return;
   const A = window.SupabaseAdapter;
-  if (!A || !A.enabled()) return;
+  if (!A || !A.enabled()) { groupsDirty = false; return; }
   groupsSyncRunning = true;
+  groupsSyncState = { ok: null, ts: groupsSyncState.ts };
+  updateGroupsSyncInfo();
   try {
-    while (groupsPending.length) {
-      const ops = groupsPending.slice();
-      let lg = null;
-      try { lg = await A.readGroups(); } catch (e) {}
-      let base = (lg && Array.isArray(lg.groups)) ? lg.groups.slice() : (state.groups || []).slice();
-      for (const op of ops) base = applyGroupOp(base, op).list;
-      // Метка всегда больше прочитанной из базы: даже если часы телефона
-      // отстают/спешат, наше изменение не окажется «старее» чужого.
-      const at = Math.max(Date.now(), Number((lg && lg.at) || 0) + 1);
-      const wrote = await A.writeGroups(base, at);
+    while (groupsDirty) {
+      groupsDirty = false;
+      const groups = (state.groups || []).slice();
+      const at = Math.max(Date.now(), Number(state.groupsAt || 0) + 1);
+      state.groupsAt = at;
+      try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
+      const wrote = await A.writeGroups(groups, at);
       if (!wrote) {
+        groupsDirty = true;
         groupsSyncState = { ok: false, ts: Date.now() };
         updateGroupsSyncInfo();
         if (groupsRetryTimer) clearTimeout(groupsRetryTimer);
-        groupsRetryTimer = setTimeout(() => { groupsRetryTimer = null; runGroupsSync(); }, 6000);
+        groupsRetryTimer = setTimeout(() => { groupsRetryTimer = null; runGroupsSync(); }, 5000);
         return;
       }
-      groupsPending.splice(0, ops.length);   // эти операции доставлены
       groupsSyncState = { ok: true, ts: Date.now() };
       updateGroupsSyncInfo();
-      if (!groupsPending.length) {
-        state.groups = base;
-        state.groupsAt = at;
-        try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
-        const ae = document.activeElement;
-        const typing = ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName || '');
-        if (!typing) { try { renderScreen(); } catch (e) {} }
-      }
       // Основное состояние (для логотипа, курсов и т.д.) — тоже в фоне.
       try { flushShared(); } catch (e) {}
     }
   } catch (e) {
+    groupsDirty = true;
     groupsSyncState = { ok: false, ts: Date.now() };
     updateGroupsSyncInfo();
     if (groupsRetryTimer) clearTimeout(groupsRetryTimer);
-    groupsRetryTimer = setTimeout(() => { groupsRetryTimer = null; runGroupsSync(); }, 6000);
-  } finally { groupsSyncRunning = false; }
+    groupsRetryTimer = setTimeout(() => { groupsRetryTimer = null; runGroupsSync(); }, 5000);
+  } finally { groupsSyncRunning = false; updateGroupsSyncInfo(); }
 }
 
 // Лёгкая подтяжка списка групп из общей базы (маленький запрос).
 // Вызывается на экране входа и при опросе: телефону не нужно читать всё состояние.
-async function syncGroupsLight() {
+async function syncGroupsLight(force) {
   const A = window.SupabaseAdapter;
   if (!A || !A.enabled()) return false;
-  if (groupsSyncRunning || groupsPending.length) return false;   // есть свои неотправленные изменения
+  // Пока свои изменения не дошли до базы — не подтягиваем чужое (затрёт наше).
+  // Но принудительное «Обновить сейчас» (force) читает всё равно.
+  if (!force && (groupsDirty || groupsSyncRunning)) return false;
   if (syncGroupsLight._busy) return false;   // защита от наслаивания/рекурсии
   syncGroupsLight._busy = true;
   try {
-    return await syncGroupsLightInner(A);
+    return await syncGroupsLightInner(A, force);
   } catch (e) { return false; }
   finally { syncGroupsLight._busy = false; }
 }
 
-async function syncGroupsLightInner(A) {
+async function syncGroupsLightInner(A, force) {
   const lg = await A.readGroups();
   if (!lg || !Array.isArray(lg.groups)) return false;
   const at = Number(lg.at || 0);
@@ -786,6 +789,22 @@ async function syncGroupsLightInner(A) {
   }
   return true;
 }
+
+// Кнопка «Обновить группы сейчас» — принудительно перечитать список из базы.
+async function refreshGroupsNow() {
+  const A = window.SupabaseAdapter;
+  if (!A || !A.enabled()) { toast('Общая база не настроена', 'err'); return; }
+  toast('Обновляем список групп…', 'ok');
+  const ok = await syncGroupsLight(true);
+  await new Promise(r => setTimeout(r, 300));
+  updateGroupsSyncInfo();
+  if (ok) toast('Список групп обновлён', 'ok');
+  else {
+    // Не изменился или не удалось прочитать — скажем, что не вышло
+    updateGroupsSyncInfo();
+    toast('Список групп не изменился (или нет связи с базой)', 'ok');
+  }
+}
 function addGroup() {
   const inp = document.getElementById('newGroupName');
   const v = String(inp && inp.value || '').trim();
@@ -793,7 +812,7 @@ function addGroup() {
   // Сразу локально (не ждём сеть)
   const r = groupsLocalApply({ type: 'add', name: v });
   if (!r.changed) { toast('Такая группа уже есть', 'err'); return; }
-  queueGroupsSync({ type: 'add', name: v });
+  queueGroupsSync();
   toast('Группа добавлена', 'ok');
 }
 function delGroup(arg) {
@@ -806,7 +825,7 @@ function delGroup(arg) {
   // блокируется и возвращает false — из-за этого удаление групп молча
   // отменялось. Удаляем сразу, вернуть группу можно той же кнопкой «Добавить».
   groupsLocalApply({ type: 'remove', name: g });
-  queueGroupsSync({ type: 'remove', name: g });
+  queueGroupsSync();
   toast('Группа удалена', 'ok');
 }
 function addGroupsFromStudents() {
@@ -818,7 +837,7 @@ function addGroupsFromStudents() {
   });
   const r = groupsLocalApply({ type: 'addMany', names: candidates });
   if (!r.changed) { toast('Новых групп у студентов нет', 'err'); return; }
-  queueGroupsSync({ type: 'addMany', names: candidates });
+  queueGroupsSync();
   toast('Добавлено групп: ' + r.added, 'ok');
 }
 
@@ -3564,6 +3583,9 @@ function screenBuilder() {
       </div>
       <div class="row mt">
         <button class="btn ghost sm" style="flex:none" onclick="addGroupsFromStudents()">↗️ Добавить группы из списка студентов</button>
+      </div>
+      <div class="row mt">
+        <button class="btn ghost sm" style="flex:none" onclick="refreshGroupsNow()">🔄 Обновить группы сейчас</button>
       </div>
     `)}
 
