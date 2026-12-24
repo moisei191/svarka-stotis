@@ -795,15 +795,29 @@ async function refreshGroupsNow() {
   const A = window.SupabaseAdapter;
   if (!A || !A.enabled()) { toast('Общая база не настроена', 'err'); return; }
   toast('Обновляем список групп…', 'ok');
-  const ok = await syncGroupsLight(true);
-  await new Promise(r => setTimeout(r, 300));
+  // Если сейчас идёт обычный опрос — дождёмся его завершения.
+  for (let i = 0; i < 40 && syncGroupsLight._busy; i++) await new Promise(r => setTimeout(r, 500));
+  let ok = false;
+  for (let i = 0; i < 3 && !ok; i++) {
+    const lg = await A.readGroups();
+    if (lg && Array.isArray(lg.groups)) {
+      const changed = JSON.stringify(lg.groups) !== JSON.stringify((state.groups || []).map(x => String(x || '').trim()).filter(Boolean))
+        || Number(lg.at || 0) !== Number(state.groupsAt || 0);
+      if (changed) {
+        state.groups = lg.groups.slice();
+        state.groupsAt = Number(lg.at || 0);
+        try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
+        if (!currentUser()) renderAuth(); else renderScreen();
+        ok = true;
+        break;
+      }
+      ok = true; break;
+    }
+    await new Promise(r => setTimeout(r, 1500));
+  }
   updateGroupsSyncInfo();
   if (ok) toast('Список групп обновлён', 'ok');
-  else {
-    // Не изменился или не удалось прочитать — скажем, что не вышло
-    updateGroupsSyncInfo();
-    toast('Список групп не изменился (или нет связи с базой)', 'ok');
-  }
+  else toast('Нет связи с общей базой — попробуйте ещё раз', 'err');
 }
 function addGroup() {
   const inp = document.getElementById('newGroupName');
