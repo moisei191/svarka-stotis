@@ -306,13 +306,13 @@ async function pushShared() {
         if (lg && Array.isArray(lg.groups)) {
           remoteN.groups = lg.groups.slice();
           remoteN.groupsAt = Number(lg.at || 0);
-          const ownEdit = groupsDirty || groupsSyncRunning;
-          if (!ownEdit) {
-            snapshot.groups = lg.groups.slice();
-            snapshot.groupsAt = Number(lg.at || 0);
-          }
         }
       } catch (e) {}
+      // Группы в основное состояние пишем только из общей базы: изменения
+      // групп ведутся отдельной очередью действий (runGroupsSync). Старый
+      // локальный снимок не должен «продвигать» старый список с новой меткой.
+      snapshot.groups = remoteN.groups || [];
+      snapshot.groupsAt = remoteN.groupsAt || 0;
       const merged = A.mergeStates(sharedBase, snapshot, remoteN);
       await A.writeState(merged);
       lastSync = { ts: Date.now(), ok: true, error: '', bytes };
@@ -373,7 +373,7 @@ async function pullShared() {
   if (sharedSaving || sharedPulling) return;
   // Пока группы ещё не дошли до базы — не подтягиваем старое состояние,
   // иначе оно затрёт только что добавленные/удалённые группы на экране.
-  if (groupsSyncRunning || groupsDirty) return;
+  if (groupsSyncRunning || groupsDirtyNow()) return;
   sharedPulling = true;
   try {
     await pullSharedInner();
@@ -397,8 +397,10 @@ async function pullSharedInner() {
     }
     const mySnapshot = JSON.parse(JSON.stringify(state));
     delete mySnapshot.session;
-    if (lg && Array.isArray(lg.groups) && !groupsDirty && !groupsSyncRunning) {
-      // Своих неотправленных правок нет — берём список из базы.
+    // Группы НЕ участвуют в общем слиянии: их ведёт отдельная очередь действий
+    // (добавить/удалить поверх свежего списка из базы). Здесь берём список
+    // из базы, чтобы старый локальный снимок не мог его перезаписать.
+    if (lg && Array.isArray(lg.groups)) {
       mySnapshot.groups = lg.groups.slice();
       mySnapshot.groupsAt = Number(lg.at || 0);
     }
@@ -411,18 +413,10 @@ async function pullSharedInner() {
     const remoteN = normalizeState(remote);
     const changed = stateKey(mergedN) !== stateKey(myN);
     rememberSharedBase(remoteN);
-    // Держим лёгкую строку групп в согласии с основным состоянием
-    // (телефоны читают именно её — она маленькая и быстро приходит).
-    try {
-      const sameGroups = lg && Array.isArray(lg.groups) &&
-        JSON.stringify(lg.groups) === JSON.stringify((merged.groups || []).map(x => String(x || '').trim()).filter(Boolean));
-      const sameAt = lg && Number(lg.at || 0) === Number(merged.groupsAt || 0);
-      if (!sameGroups || !sameAt) {
-        A.writeGroups(merged.groups || [], merged.groupsAt || Date.now()).catch(() => {});
-      }
-    } catch (e) {}
-    // Если локальные изменения (например, добавленные группы) не дошли до базы
-    // из-за обрыва сети — досылаем их (самовосстановление синхронизации).
+    // Строку групп пишет ТОЛЬКО очередь действий (runGroupsSync: «добавить»/
+    // «удалить» поверх свежего списка из базы). Здесь её не трогаем — иначе
+    // старый снимок списка мог бы вернуть удалённую группу.
+    // Если локальные изменения (не группы) не дошли до базы — досылаем их.
     if (stateKey(mergedN) !== stateKey(remoteN)) scheduleSharedSave();
     if (changed) {
       const sess = state.session;
@@ -477,8 +471,12 @@ async function loadShared() {
       // Берём СВЕЖИЙ локальный снимок (мог измениться, пока шёл запрос).
       const localNow = JSON.parse(JSON.stringify(state));
       delete localNow.session;
-      if (lg && Array.isArray(lg.groups) && !groupsDirty && !groupsSyncRunning) {
-        localNow.groups = lg.groups.slice();
+      if (lg && Array.isArray(lg.groups)) {
+        // Список — из базы; неотправленные действия (если есть) накладываем
+        // сверху, чтобы интерфейс не мигал старым списком.
+        let g = lg.groups.slice();
+        try { for (const op of groupsOps) g = applyGroupOp(g, op).list; } catch (e) {}
+        localNow.groups = g;
         localNow.groupsAt = Number(lg.at || 0);
       }
       // sharedBase — состояние общей базы, каким мы его видели раньше.
@@ -682,12 +680,24 @@ function groupsLocalApply(op) {
     state.groupsAt = Date.now();
     save();
     try { renderScreen(); } catch (e) {}
+    // Запоминаем само действие — повторим, даже если сеть оборвётся.
+    if (op && op.type) { groupsOps.push(op); saveGroupOps(); }
   }
   return r;
 }
 
+// Очередь НЕОТПРАВЛЕННЫХ ДЕЙСТВИЙ (не снимков списка!).
+// Раньше при обрыве сети телефон повторял запись СТАРОГО снимка списка с новой
+// меткой времени — и мог перезаписать базу, вернув удалённые группы. Теперь
+// храним и повторяем само действие («добавить X» / «удалить Y»), а применяем
+// его к СВЕЖЕМУ списку из базы. Переживает перезагрузку страницы.
+const GP_OPS_KEY = 'stotis_group_ops';
+let groupsOps = [];
+try { groupsOps = JSON.parse(localStorage.getItem(GP_OPS_KEY) || '[]') || []; } catch (e) { groupsOps = []; }
+function saveGroupOps() { try { localStorage.setItem(GP_OPS_KEY, JSON.stringify(groupsOps)); } catch (e) {} }
+function groupsDirtyNow() { return groupsOps.length > 0; }
+
 let groupsSyncRunning = false;
-let groupsDirty = false;                 // есть локальные изменения, ещё не доставленные в базу
 let groupsFailCount = 0;                 // сколько раз подряд не удалось записать
 let groupsRetryTimer = null;
 let groupsSyncState = { ok: null, ts: 0 };   // для надписи о состоянии отправки
@@ -714,58 +724,69 @@ function authGroupsStatusText() {
   const d = A.groupsDiag ? A.groupsDiag() : null;
   if (!d || !d.at) return 'Групп в списке: ' + n + ' · запрашиваем общую базу…';
   if (d.ok) return 'Групп в списке: ' + n + ' · связь с базой есть (' + Math.round(d.ms / 100) / 10 + ' с назад)';
-  return 'Групп в списке: ' + n + ' · НЕТ СВЯЗИ с базой: ' + (d.err || 'ошибка');
+  return 'Групп в списке: ' + n + ' · база не ответила: ' + (d.err || 'ошибка') + ' · пробуем ещё…';
 }
 
 // Ставит изменение в очередь и запускает фоновую отправку (не ждём).
 function queueGroupsSync() {
-  groupsDirty = true;
   runGroupsSync();
 }
 
-// Фоновая отправка. Пишем СРАЗУ наш список с меткой времени (без лишнего
-// чтения перед записью — на этой сети оно отнимало до 20 с). Побеждает тот,
-// кто изменил позже (Last-Write-Wins), поэтому добавление и удаление доходят.
-// При обрыве/таймауте — повтор с новой меткой (операция не теряется).
+// Фоновая отправка. Берём СВЕЖИЙ список групп из базы, применяем к нему
+// ВСЕ ожидающие действия (добавить/удалить) и записываем результат.
+// Так удалённая группа не вернётся: даже если отправку повторить через
+// минуту, она повторит именно УДАЛЕНИЕ, а не старый снимок списка.
 async function runGroupsSync() {
   if (groupsSyncRunning) return;
   const A = window.SupabaseAdapter;
-  if (!A || !A.enabled()) { groupsDirty = false; return; }
+  if (!A || !A.enabled()) return;
   groupsSyncRunning = true;
   groupsSyncState = { ok: null, ts: groupsSyncState.ts };
   updateGroupsSyncInfo();
   try {
-    while (groupsDirty) {
-      groupsDirty = false;
-      const groups = (state.groups || []).slice();
-      const at = Math.max(Date.now(), Number(state.groupsAt || 0) + 1);
-      state.groupsAt = at;
-      try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
-      const wrote = await A.writeGroups(groups, at);
-      if (!wrote) {
-        groupsDirty = true;
+    while (groupsOps.length) {
+      const ops = groupsOps.slice();
+      let lg = null;
+      try { lg = await A.readGroups(); } catch (e) {}
+      // Свежий список из базы (если прочитать не удалось — повторим позже).
+      if (!lg || !Array.isArray(lg.groups)) {
         groupsFailCount++;
         groupsSyncState = { ok: false, ts: Date.now() };
         updateGroupsSyncInfo();
         if (groupsRetryTimer) clearTimeout(groupsRetryTimer);
         groupsRetryTimer = setTimeout(() => { groupsRetryTimer = null; runGroupsSync(); }, 5000);
-        // Если писать не удаётся долго (сеть на телефоне), отпускаем «свою»
-        // версию: пусть список подтянется из базы (там он свежее).
-        if (groupsFailCount >= 4) {
-          groupsDirty = false;
-          groupsFailCount = 0;
-          try { syncGroupsLight(true); } catch (e) {}
-        }
         return;
       }
+      let base = lg.groups.slice();
+      for (const op of ops) base = applyGroupOp(base, op).list;
+      const at = Math.max(Date.now(), Number(lg.at || 0) + 1);
+      const wrote = await A.writeGroups(base, at);
+      if (!wrote) {
+        groupsFailCount++;
+        groupsSyncState = { ok: false, ts: Date.now() };
+        updateGroupsSyncInfo();
+        if (groupsRetryTimer) clearTimeout(groupsRetryTimer);
+        groupsRetryTimer = setTimeout(() => { groupsRetryTimer = null; runGroupsSync(); }, 5000);
+        return;
+      }
+      // Доставлено — убираем именно эти действия из очереди.
+      groupsOps.splice(0, ops.length);
+      saveGroupOps();
       groupsFailCount = 0;
       groupsSyncState = { ok: true, ts: Date.now() };
+      state.groups = base;
+      state.groupsAt = at;
+      try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
+      if (!groupsOps.length) {
+        const ae = document.activeElement;
+        const typing = ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName || '');
+        if (!typing) { try { renderScreen(); } catch (e) {} }
+      }
       updateGroupsSyncInfo();
       // Основное состояние (для логотипа, курсов и т.д.) — тоже в фоне.
       try { flushShared(); } catch (e) {}
     }
   } catch (e) {
-    groupsDirty = true;
     groupsFailCount++;
     groupsSyncState = { ok: false, ts: Date.now() };
     updateGroupsSyncInfo();
@@ -796,7 +817,7 @@ async function syncGroupsLightInner(A, force) {
   // сравнений «чей timestamp новее»: если часы телефона спешат, его старая
   // копия списка навсегда считалась бы «новее» базы и никогда не обновилась.
   // Свои неотправленные изменения не трогаем — вдруг это ещё не ушло в базу.
-  const ownEdit = !force && (groupsDirty || groupsSyncRunning);
+  const ownEdit = !force && (groupsDirtyNow() || groupsSyncRunning);
   if (ownEdit) { updateGroupsSyncInfo(); return false; }
   if (JSON.stringify(lg.groups) === JSON.stringify(localGroups)) {
     state.groupsAt = at;
@@ -805,7 +826,6 @@ async function syncGroupsLightInner(A, force) {
     return false;
   }
   // Принимаем список из общей базы.
-  groupsDirty = false;
   if (groupsRetryTimer) { clearTimeout(groupsRetryTimer); groupsRetryTimer = null; }
   state.groups = lg.groups.slice();
   state.groupsAt = at;

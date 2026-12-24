@@ -112,18 +112,58 @@
     if (kind === 'w') writeChain = next; else readChain = next;
     return p;
   }
+  // ---------- «наперегонки» (на медленной мобильной сети) ----------
+  // На телефоне один запрос до Supabase может висеть и не уложиться в таймаут.
+  // Запускаем несколько вариантов запроса с небольшим сдвигом и берём первый
+  // успешный ответ. Вариант с apikey в адресе — «простой» CORS-запрос, без
+  // предварительного preflight-запроса (на телефоне это заметная экономия).
+  async function race(url, variants, timeout) {
+    // variants: [{ url, opts, delay }]
+    const ctrls = [];
+    let lastErr = null;
+    return await new Promise((resolve, reject) => {
+      let pending = variants.length, settled = false;
+      const finish = () => { if (--pending === 0 && !settled) { settled = true; reject(lastErr || new Error('network error')); } };
+      variants.forEach((v) => {
+        setTimeout(() => {
+          if (settled) { finish(); return; }
+          const ctrl = new AbortController();
+          ctrls.push(ctrl);
+          const t = setTimeout(() => ctrl.abort(), timeout);
+          fetch(v.url, { ...(v.opts || {}), signal: ctrl.signal, cache: 'no-store' })
+            .then((res) => res.text().then((text) => ({ status: res.status, ok: res.ok, text })))
+            .then((r) => {
+              clearTimeout(t);
+              if (r.ok) { if (!settled) { settled = true; ctrls.forEach((c) => { try { c.abort(); } catch (e) {} }); resolve(r); } }
+              else { lastErr = new Error('HTTP ' + r.status); finish(); }
+            })
+            .catch((e) => { clearTimeout(t); lastErr = e; finish(); });
+        }, v.delay || 0);
+      });
+    });
+  }
+
   // Диагностика последнего чтения групп (что и почему не пришло) — показывается
   // пользователю на экране входа, чтобы понять причину (сеть/ошибка сервера).
   let gDiag = { at: 0, ok: null, err: '', ms: 0 };
+  function humanErr(e) {
+    const n = String((e && (e.name || e.message)) || e || '');
+    if (n === 'AbortError' || /abort/i.test(n)) return 'таймаут (сеть не отвечает)';
+    if (!n) return 'ошибка сети';
+    return n;
+  }
   async function readGroups() {
     const c = cfg();
     if (!c) return null;
     const t0 = Date.now();
     try {
-      // Одна попытка 15 с: повтор делает опрос (раз в 6 с), а не эта функция —
-      // иначе таймауты складывались бы и телефон долго ждал.
-      const res = await light(() => request(c.url + '/rest/v1/app_state?key=eq.groups&select=value', { headers: H(c) }, 1, 15000), 'r');
-      if (!res.ok) { gDiag = { at: Date.now(), ok: false, err: 'HTTP ' + res.status, ms: Date.now() - t0 }; return null; }
+      const base = c.url + '/rest/v1/app_state?key=eq.groups&select=value';
+      // Два варианта: как раньше (заголовки) и без preflight (apikey в адресе).
+      // Второй стартует через 2 с, если первый ещё не ответил; таймаут 20 с.
+      const res = await light(() => race(base, [
+        { url: base, opts: { headers: H(c) }, delay: 0 },
+        { url: base + '&apikey=' + encodeURIComponent(c.key), opts: {}, delay: 2000 }
+      ], 20000), 'r');
       let rows = [];
       try { rows = JSON.parse(res.text || '[]'); } catch (e) { gDiag = { at: Date.now(), ok: false, err: 'ответ не JSON', ms: Date.now() - t0 }; return null; }
       const v = rows[0] && rows[0].value;
@@ -131,7 +171,7 @@
       gDiag = { at: Date.now(), ok: true, err: '', ms: Date.now() - t0 };
       return { groups: v.groups.map(x => String(x || '').trim()).filter(Boolean), at: Number(v.at || 0) };
     } catch (e) {
-      gDiag = { at: Date.now(), ok: false, err: String((e && (e.name || e.message)) || e || 'network error'), ms: Date.now() - t0 };
+      gDiag = { at: Date.now(), ok: false, err: humanErr(e), ms: Date.now() - t0 };
       return null;
     }
   }
@@ -140,14 +180,21 @@
     const c = cfg();
     if (!c) return false;
     try {
-      // Одна попытка 30 с: запись с этой сети идёт 20–45 с. Повтор делает
-      // runGroupsSync (каждые 5 с) с новой меткой времени.
-      const res = await light(() => request(c.url + '/rest/v1/app_state?on_conflict=key', {
+      const wurl = c.url + '/rest/v1/app_state?on_conflict=key';
+      const body = JSON.stringify({ key: 'groups', value: { groups: groups || [], at: Number(at) || Date.now() } });
+      const opts = {
         method: 'POST',
         headers: { ...H(c), 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
-        body: JSON.stringify({ key: 'groups', value: { groups: groups || [], at: Number(at) || Date.now() } }),
+        body,
         keepalive: false
-      }, 1, 30000), 'w');
+      };
+      // Запись идёт 20–45 с на медленной сети. Пишем «наперегонки»: второй
+      // запрос уходит через 3 с, если первый ещё не ответил. Оба идемпотентны
+      // (upsert с одной и той же меткой) — дубль безопасен.
+      const res = await light(() => race(wurl, [
+        { url: wurl, opts, delay: 0 },
+        { url: wurl, opts, delay: 3000 }
+      ], 30000), 'w');
       return !!res.ok;
     } catch (e) { return false; }
   }
