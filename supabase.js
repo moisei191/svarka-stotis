@@ -152,14 +152,22 @@
     if (!n) return 'ошибка сети';
     return n;
   }
-  // Запасной канал: groups.json в этом же репозитории (тот же origin, что и
-  // сайт). Телефоны, чья сеть не пропускает прямой доступ к Supabase, читают
-  // список групп отсюда. Файл обновляет GitHub Actions (см. .github/workflows).
+  // Запасной канал: groups.json в этом же репозитории. Телефоны, чья сеть не
+  // пропускает прямой доступ к Supabase, читают список групп отсюда.
+  // Читаем с raw.githubusercontent.com (CDN Fastly): он отдаёт обновлённый файл
+  // за ~2 с (с cache-buster'ом), тогда как GitHub Pages кэширует до 10 минут.
+  // Это другой origin, поэтому Service Worker приложения его не перехватывает.
+  // Обновляет файл фоновый «наблюдатель» на компьютере преподавателя
+  // (watch_groups.cjs): он пишет свежий groups.json через GitHub Contents API
+  // сразу после изменения группы.
+  const GROUPS_RAW = 'https://raw.githubusercontent.com/moisei191/svarka-stotis/main/groups.json';
   async function readGroupsJson() {
     try {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), 15000);
-      const res = await fetch('./groups.json?_=' + Date.now(), { signal: ctrl.signal, cache: 'no-store' });
+      // cache-buster + no-store: обходит и кэш браузера, и CDN-кэш (Fastly
+      // считает каждый новый URL отдельным запросом).
+      const res = await fetch(GROUPS_RAW + '?_=' + Date.now(), { signal: ctrl.signal, cache: 'no-store', mode: 'cors' });
       const txt = await res.text();
       clearTimeout(t);
       if (!res.ok) return null;
@@ -167,40 +175,68 @@
       if (!v || !Array.isArray(v.groups)) return null;
       const g = v.groups.map(x => String(x || '').trim()).filter(Boolean);
       return { groups: g, at: Number(v.at || 0) };
-    } catch (e) { return null; }
+    } catch (e) {
+      // Крайний случай: raw недоступен — пробуем тот же файл на Pages.
+      try {
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 12000);
+        const res = await fetch('./groups.json?_=' + Date.now(), { signal: ctrl.signal, cache: 'no-store' });
+        const txt = await res.text();
+        clearTimeout(t);
+        if (!res.ok) return null;
+        const v = JSON.parse(txt);
+        if (!v || !Array.isArray(v.groups)) return null;
+        const g = v.groups.map(x => String(x || '').trim()).filter(Boolean);
+        return { groups: g, at: Number(v.at || 0) };
+      } catch (e2) { return null; }
+    }
   }
 
   async function readGroups() {
     const c = cfg();
-    if (!c) return null;
     const t0 = Date.now();
-    try {
-      const base = c.url + '/rest/v1/app_state?key=eq.groups&select=value';
-      // Сначала прямой запрос к Supabase (два варианта наперегонки: с
-      // заголовками и без preflight — apikey в адресе).
-      const res = await light(() => race(base, [
-        { url: base, opts: { headers: H(c) }, delay: 0 },
-        { url: base + '&apikey=' + encodeURIComponent(c.key), opts: {}, delay: 2000 }
-      ], 20000), 'r');
-      let rows = [];
-      try { rows = JSON.parse(res.text || '[]'); } catch (e) { /* fallthrough to fallback */ }
-      const v = rows[0] && rows[0].value;
-      if (v && Array.isArray(v.groups)) {
-        gDiag = { at: Date.now(), ok: true, src: 'supabase', err: '', ms: Date.now() - t0 };
-        return { groups: v.groups.map(x => String(x || '').trim()).filter(Boolean), at: Number(v.at || 0), src: 'supabase' };
+    // Запускаем оба канала ПАРАЛЛЕЛЬНО и берём первый успешный:
+    //  • Supabase — источник истины (на компьютере отвечает за ~0,3 с);
+    //  • groups.json (raw.githubusercontent.com) — запасной канал для телефонов,
+    //    у которых сеть не пропускает прямой путь до Supabase (отвечает за ~2 с).
+    // Supabase-ветку НЕ ставим в сериализующую очередь light(): на телефоне
+    // такие чтения висят и копились бы в очереди, забивая соединения. Вместо
+    // этого — один короткий прямой GET с таймаутом 8 с; параллельно идёт резерв.
+    let first = null;
+    await new Promise((resolve) => {
+      let pending = c ? 2 : 1;
+      const done = (r) => {
+        if (first !== null) return;
+        if (r) { first = r; resolve(); return; }
+        if (--pending === 0) resolve();
+      };
+      if (c) {
+        const base = c.url + '/rest/v1/app_state?key=eq.groups&select=value';
+        const ctrl = new AbortController();
+        const t = setTimeout(() => ctrl.abort(), 8000);
+        fetch(base, { headers: H(c), signal: ctrl.signal, cache: 'no-store' })
+          .then((res) => res.text().then((text) => ({ status: res.status, ok: res.ok, text })))
+          .then((r) => {
+            clearTimeout(t);
+            if (!r.ok) return done(null);
+            let rows = [];
+            try { rows = JSON.parse(r.text || '[]'); } catch (e) {}
+            const v = rows[0] && rows[0].value;
+            if (v && Array.isArray(v.groups)) {
+              done({ groups: v.groups.map(x => String(x || '').trim()).filter(Boolean), at: Number(v.at || 0), src: 'supabase' });
+            } else done(null);
+          })
+          .catch(() => { clearTimeout(t); done(null); });
       }
-      throw new Error('supabase read failed');
-    } catch (e) {
-      // Запасной канал — группы из groups.json (тот же сайт). Телефон его
-      // достаёт, даже когда Supabase недоступен.
-      const fb = await readGroupsJson();
-      if (fb) {
-        gDiag = { at: Date.now(), ok: true, src: 'site', err: '', ms: Date.now() - t0 };
-        return { groups: fb.groups, at: fb.at, src: 'site' };
-      }
-      gDiag = { at: Date.now(), ok: false, err: humanErr(e), ms: Date.now() - t0 };
-      return null;
+      readGroupsJson().then((fb) => done(fb ? { groups: fb.groups, at: fb.at, src: 'site' } : null));
+    });
+
+    if (first) {
+      gDiag = { at: Date.now(), ok: true, src: first.src, err: '', ms: Date.now() - t0 };
+      return first;
     }
+    gDiag = { at: Date.now(), ok: false, err: 'база и резерв не ответили', ms: Date.now() - t0 };
+    return null;
   }
   function groupsDiag() { return gDiag; }
   async function writeGroups(groups, at) {

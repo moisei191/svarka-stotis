@@ -355,13 +355,15 @@ function startSharedPolling() {
     if (document.hidden) return;
     await pullShared();
   }, 15000);
-  // Группы (маленькая строка ~150 байт) опрашиваем чаще — раз в 6 секунд.
-  // Так изменения с другого устройства появляются на телефоне быстрее.
+  // Группы (маленькая строка ~150 байт) опрашиваем часто — раз в 3 секунды.
+  // Запасной канал (groups.json через raw.githubusercontent.com) отдаёт
+  // обновление за ~2 с, поэтому 3 с достаточно, чтобы студент увидел
+  // новую/удалённую группу на экране входа практически сразу.
   if (!groupsPollTimer) {
     groupsPollTimer = setInterval(() => {
       if (document.hidden) return;
       try { syncGroupsLight().catch(() => {}); } catch (e) {}
-    }, 6000);
+    }, 3000);
   }
 }
 
