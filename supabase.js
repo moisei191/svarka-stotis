@@ -65,12 +65,23 @@
   async function readState() {
     const c = cfg();
     if (!c) return null;
-    // Чтение — в общую очередь (не чаще одного запроса за раз), с повторами
-    const res = await enqueue(() => request(c.url + '/rest/v1/app_state?key=eq.state&select=value', { headers: H(c) }, 3));
-    let rows = [];
-    try { rows = JSON.parse(res.text || '[]'); } catch (e) {}
-    if (!rows.length) return null;
-    return rows[0].value;
+    // Чтение полного состояния (~12–15 КБ). На медленной сети телефона один
+    // запрос может висеть. Читаем «наперегонки»: обычный вариант (заголовки) и
+    // вариант с apikey в адресе (без CORS-preflight, стартует через 2 с).
+    // Первый успешный побеждает. Раньше чтение шло одним запросом в очереди и
+    // могло блокировать запись студентских данных.
+    const url = c.url + '/rest/v1/app_state?key=eq.state&select=value';
+    try {
+      const res = await race(url, [
+        { url, opts: { headers: H(c) }, delay: 0 },
+        { url: url + '&apikey=' + encodeURIComponent(c.key), opts: {}, delay: 2000 }
+      ], 20000);
+      if (!res.ok) return null;
+      let rows = [];
+      try { rows = JSON.parse(res.text || '[]'); } catch (e) {}
+      if (!rows.length) return null;
+      return rows[0].value;
+    } catch (e) { return null; }
   }
 
   async function writeState(value) {
@@ -79,16 +90,30 @@
     // UPSERT: надёжно создаёт строку, если её ещё нет, и обновляет существующую.
     // (PATCH по несуществующей строке возвращает 204, но ничего не пишет!)
     // upsert идемпотентен → безопасно повторять при обрывах.
-    // Запись идёт в НАЧАЛО очереди (urgent), чтобы не терялась в шторме чтений.
+    // Запись идёт 7–45 с на медленной сети. Как и у групп (writeGroups), пишем
+    // «наперегонки»: два одинаковых POST с зазором. Первый успешный побеждает;
+    // оба идемпотентны (тот же value) — дубль безопасен. Раньше запись была
+    // ОДНИМ запросом и на телефоне не проходила — из-за этого результаты,
+    // сообщения и ответы студентов не доезжали до общей базы (а группы доезжали:
+    // у них гонка уже была).
     const body = JSON.stringify({ key: 'state', value });
-    const res = await enqueue(() => request(c.url + '/rest/v1/app_state?on_conflict=key', {
+    const wurl = c.url + '/rest/v1/app_state?on_conflict=key';
+    const opts = {
       method: 'POST',
       headers: { ...H(c), 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
       body,
       keepalive: false
-    }, 3, 25000), true);   // запись может идти 7–20 с — таймаут 25 с
-    if (!res.ok) throw new Error('Supabase write: ' + res.status);
-    return true;
+    };
+    try {
+      const res = await race(wurl, [
+        { url: wurl, opts, delay: 0 },
+        { url: wurl, opts, delay: 3000 }
+      ], 30000);
+      if (!res.ok) throw new Error('Supabase write: ' + res.status);
+      return true;
+    } catch (e) {
+      throw new Error('Supabase write: ' + ((e && e.message) || String(e)));
+    }
   }
 
   // ---------- лёгкая синхронизация групп ----------
