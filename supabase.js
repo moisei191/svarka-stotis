@@ -152,25 +152,52 @@
     if (!n) return 'ошибка сети';
     return n;
   }
+  // Запасной канал: groups.json в этом же репозитории (тот же origin, что и
+  // сайт). Телефоны, чья сеть не пропускает прямой доступ к Supabase, читают
+  // список групп отсюда. Файл обновляет GitHub Actions (см. .github/workflows).
+  async function readGroupsJson() {
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 15000);
+      const res = await fetch('./groups.json?_=' + Date.now(), { signal: ctrl.signal, cache: 'no-store' });
+      const txt = await res.text();
+      clearTimeout(t);
+      if (!res.ok) return null;
+      const v = JSON.parse(txt);
+      if (!v || !Array.isArray(v.groups)) return null;
+      const g = v.groups.map(x => String(x || '').trim()).filter(Boolean);
+      return { groups: g, at: Number(v.at || 0) };
+    } catch (e) { return null; }
+  }
+
   async function readGroups() {
     const c = cfg();
     if (!c) return null;
     const t0 = Date.now();
     try {
       const base = c.url + '/rest/v1/app_state?key=eq.groups&select=value';
-      // Два варианта: как раньше (заголовки) и без preflight (apikey в адресе).
-      // Второй стартует через 2 с, если первый ещё не ответил; таймаут 20 с.
+      // Сначала прямой запрос к Supabase (два варианта наперегонки: с
+      // заголовками и без preflight — apikey в адресе).
       const res = await light(() => race(base, [
         { url: base, opts: { headers: H(c) }, delay: 0 },
         { url: base + '&apikey=' + encodeURIComponent(c.key), opts: {}, delay: 2000 }
       ], 20000), 'r');
       let rows = [];
-      try { rows = JSON.parse(res.text || '[]'); } catch (e) { gDiag = { at: Date.now(), ok: false, err: 'ответ не JSON', ms: Date.now() - t0 }; return null; }
+      try { rows = JSON.parse(res.text || '[]'); } catch (e) { /* fallthrough to fallback */ }
       const v = rows[0] && rows[0].value;
-      if (!v || !Array.isArray(v.groups)) { gDiag = { at: Date.now(), ok: false, err: 'нет строки групп в базе', ms: Date.now() - t0 }; return null; }
-      gDiag = { at: Date.now(), ok: true, err: '', ms: Date.now() - t0 };
-      return { groups: v.groups.map(x => String(x || '').trim()).filter(Boolean), at: Number(v.at || 0) };
+      if (v && Array.isArray(v.groups)) {
+        gDiag = { at: Date.now(), ok: true, src: 'supabase', err: '', ms: Date.now() - t0 };
+        return { groups: v.groups.map(x => String(x || '').trim()).filter(Boolean), at: Number(v.at || 0), src: 'supabase' };
+      }
+      throw new Error('supabase read failed');
     } catch (e) {
+      // Запасной канал — группы из groups.json (тот же сайт). Телефон его
+      // достаёт, даже когда Supabase недоступен.
+      const fb = await readGroupsJson();
+      if (fb) {
+        gDiag = { at: Date.now(), ok: true, src: 'site', err: '', ms: Date.now() - t0 };
+        return { groups: fb.groups, at: fb.at, src: 'site' };
+      }
       gDiag = { at: Date.now(), ok: false, err: humanErr(e), ms: Date.now() - t0 };
       return null;
     }
