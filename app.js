@@ -236,7 +236,11 @@ function rememberSharedBase(obj) {
 function save() {
   try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) { toast('Не удалось сохранить данные', 'err'); }
   saveSessionLocal();
-  if (window.SupabaseAdapter && window.SupabaseAdapter.enabled()) scheduleSharedSave();
+  if (window.SupabaseAdapter && window.SupabaseAdapter.enabled()) {
+    scheduleSharedSave();
+    // Студенческие данные досылаем отдельным лёгким каналом (надёжно на телефонах)
+    scheduleStudentsSave();
+  }
 }
 
 // Запись в общую базу с объединением изменений (чтобы не затереть чужие данные)
@@ -356,6 +360,9 @@ function startSharedPolling() {
   sharedPollTimer = setInterval(async () => {
     if (document.hidden) return;
     await pullShared();
+    if (window.SupabaseAdapter && window.SupabaseAdapter.readStudents) {
+      pullStudentsLight().catch(() => {});
+    }
   }, 15000);
   // Группы (маленькая строка ~150 байт) опрашиваем часто — раз в 3 секунды.
   // Запасной канал (groups.json через raw.githubusercontent.com) отдаёт
@@ -502,6 +509,135 @@ async function loadShared() {
     return 'empty';
   } catch (e) { /* остаёмся на локальном */ }
   return null;
+}
+
+/* ============================================================
+   Лёгкая строка данных студентов (key='students')
+   ------------------------------------------------------------
+   Результаты, ответы экзаменов, выданные билеты, сообщения,
+   ежедневные задания, оценки словаря, призы и список студентов
+   живут в отдельной НЕБОЛЬШОЙ строке общей базы — как список
+   групп (key='groups'). Полное состояние (key='state') содержит
+   логотип/материалы и пишется на телефоне 20+ секунд, из-за чего
+   ответы студентов не доходили до преподавателя. Студенческие
+   данные — это пара КБ без картинок, пишутся «наперегонки» и
+   доезжают даже на слабой сети телефона.
+   ============================================================ */
+const STUDENT_FIELDS = ['users', 'results', 'examAttempts', 'examIssued', 'feedback', 'daily', 'dictMarks', 'prizes'];
+const LS_STUDENTS_BASE = 'stotis_students_base';
+let studentsBase = null;      // последнее известное состояние строки students в общей базе
+let studentsSaveTimer = null;
+let studentsSaving = false;
+let studentsDirty = false;
+
+function loadStudentsBase() {
+  try {
+    const raw = localStorage.getItem(LS_STUDENTS_BASE);
+    if (raw) { studentsBase = JSON.parse(raw); return; }
+  } catch (e) {}
+  studentsBase = null;
+}
+function rememberStudentsBase(obj) {
+  studentsBase = JSON.parse(JSON.stringify(obj));
+  try { localStorage.setItem(LS_STUDENTS_BASE, JSON.stringify(studentsBase)); } catch (e) {}
+}
+
+// Только студенческие поля состояния (без картинок/материалов/настроек).
+function studentsSlice(src) {
+  src = src || {};
+  return {
+    users: JSON.parse(JSON.stringify(src.users || [])),
+    results: JSON.parse(JSON.stringify(src.results || [])),
+    examAttempts: JSON.parse(JSON.stringify(src.examAttempts || [])),
+    examIssued: JSON.parse(JSON.stringify(src.examIssued || [])),
+    feedback: JSON.parse(JSON.stringify(src.feedback || [])),
+    daily: JSON.parse(JSON.stringify(src.daily || {})),
+    dictMarks: JSON.parse(JSON.stringify(src.dictMarks || [])),
+    prizes: JSON.parse(JSON.stringify(src.prizes || []))
+  };
+}
+
+// Трёхстороннее слияние студенческих данных: массивы — по id (удаления
+// тоже учитываются), объект daily — по ключам. Семантика та же, что у
+// mergeStates в supabase.js, но только для лёгких полей.
+function mergeStudents(base, local, remote) {
+  base = base || {}; local = local || {}; remote = remote || {};
+  const key = (x) => (x && typeof x === 'object' && x.id !== undefined) ? String(x.id) : JSON.stringify(x);
+  function arr(b, l, r) {
+    b = b || []; l = l || []; r = r || [];
+    const bm = new Map(b.map(x => [key(x), x]));
+    const lm = new Map(l.map(x => [key(x), x]));
+    const out = new Map(r.map(x => [key(x), x]));
+    for (const k of bm.keys()) if (!lm.has(k)) out.delete(k);          // локальные удаления
+    for (const [k, v] of lm) if (!bm.has(k) || JSON.stringify(bm.get(k)) !== JSON.stringify(v)) out.set(k, v);  // локальные добавления/правки
+    return [...out.values()];
+  }
+  function daily(b, l, r) {
+    b = b || {}; l = l || {}; r = r || {};
+    const out = { ...r };
+    for (const k of Object.keys(b)) if (!(k in l)) delete out[k];
+    for (const k of Object.keys(l)) if (!(k in b) || JSON.stringify(b[k]) !== JSON.stringify(l[k])) out[k] = l[k];
+    return out;
+  }
+  const out = {};
+  for (const f of STUDENT_FIELDS) {
+    out[f] = (f === 'daily') ? daily(base[f], local[f], remote[f]) : arr(base[f], local[f], remote[f]);
+  }
+  return out;
+}
+
+function applyStudentsSlice(slice) {
+  for (const f of STUDENT_FIELDS) state[f] = slice[f];
+  try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
+}
+
+// Отправить студенческие данные в общую базу (лёгкий быстрый путь).
+async function pushStudentsLight() {
+  const A = window.SupabaseAdapter;
+  if (!A || !A.enabled() || !A.readStudents || !A.writeStudents) return;
+  if (studentsSaving) { studentsDirty = true; return; }
+  studentsSaving = true;
+  try {
+    for (;;) {
+      studentsDirty = false;
+      const local = studentsSlice(state);
+      let remote;
+      try { remote = await A.readStudents(); }
+      catch (e) { return; }   // не прочитали удалённую строку — не пишем вслепую (повторим позже)
+      const merged = mergeStudents(studentsBase || {}, local, remote || {});
+      const ok = await A.writeStudents(merged);
+      if (ok) rememberStudentsBase(merged);
+      if (!studentsDirty) break;
+    }
+  } finally { studentsSaving = false; }
+}
+function scheduleStudentsSave() {
+  clearTimeout(studentsSaveTimer);
+  studentsSaveTimer = setTimeout(pushStudentsLight, 700);
+}
+function flushStudents() {
+  clearTimeout(studentsSaveTimer);
+  return pushStudentsLight().catch(() => {});
+}
+
+// Подтянуть свежие студенческие данные из общей базы (для преподавателя).
+async function pullStudentsLight() {
+  const A = window.SupabaseAdapter;
+  if (!A || !A.enabled() || !A.readStudents) return;
+  if (studentsSaving) return;
+  let remote;
+  try { remote = await A.readStudents(); } catch (e) { return; }
+  if (!remote) return;
+  const local = studentsSlice(state);
+  const merged = mergeStudents(studentsBase || {}, local, remote);
+  rememberStudentsBase(remote);
+  const before = stateKey(studentsSlice(state));
+  applyStudentsSlice(merged);
+  if (stateKey(studentsSlice(state)) !== before) {
+    const ae = document.activeElement;
+    const typing = ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName || '');
+    if (!typing) render();
+  }
 }
 
 /* ---------- toast / fx ---------- */
@@ -2969,6 +3105,7 @@ function sendFeedback() {
   });
   save();
   flushShared();
+  flushStudents();
   $('#fbSubject').value = '';
   $('#fbBody').value = '';
   toast('Сообщение отправлено преподавателю', 'ok');
@@ -3212,6 +3349,7 @@ function startExam(id) {
     ts: Date.now()
   });
   save();
+  flushStudents();    // выдача билета — сразу в лёгкую строку студентов
   renderScreen();
 }
 function examGoAnswer() {
@@ -3241,6 +3379,7 @@ function examSubmitAnswer() {
   });
   save();
   flushShared();      // ответ студента — сразу в общую базу, без задержки
+  flushStudents();    // и в лёгкую строку студентов (надёжный канал для телефонов)
   clearExamState();   // выдача остаётся в истории для преподавателя
   toast('Ответ отправлен преподавателю', 'ok');
   sparks();
@@ -4542,6 +4681,7 @@ function reorderSiblings(type, movedId, targetId) {
 function init() {
   load();
   loadSharedBase();   // база сравнения для слияния (переживает перезагрузку страницы)
+  loadStudentsBase(); // база сравнения для лёгкой строки данных студентов
   applyAccent(state.settings.accent);
   document.body.className = state.theme === 'light' ? 'light' : '';
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) {
@@ -4584,19 +4724,26 @@ function init() {
       }
       shrinkStoredImages();   // большие логотип/баннер → сжать и дослать в базу
     }).catch(() => {});
+    // Досылаем студенческие данные лёгким каналом сразу при загрузке:
+    // на телефоне преподавателя уже мог накопиться студент «Моисеенко»
+    // с ответами, который ещё не попал в общую базу. Лёгкая строка
+    // (без логотипа/материалов) доезжает даже на слабой сети.
+    setTimeout(() => { pullStudentsLight().catch(() => {}); }, 1500);
+    setTimeout(() => { scheduleStudentsSave(); }, 3000);
   }
   // При уходе со страницы — дослать несохранённые данные
-  window.addEventListener('pagehide', () => { if (window.SupabaseAdapter && window.SupabaseAdapter.enabled()) flushShared(); });
+  window.addEventListener('pagehide', () => { if (window.SupabaseAdapter && window.SupabaseAdapter.enabled()) { flushShared(); flushStudents(); } });
   document.addEventListener('visibilitychange', () => {
     if (!window.SupabaseAdapter || !window.SupabaseAdapter.enabled()) return;
-    if (document.hidden) flushShared();
-    else { try { syncGroupsLight().catch(() => {}); } catch (e) {} pullShared(); }   // вернулись на вкладку — сразу подтянуть свежие данные
+    if (document.hidden) { flushShared(); flushStudents(); }
+    else { try { syncGroupsLight().catch(() => {}); } catch (e) {} pullShared(); pullStudentsLight().catch(() => {}); }   // вернулись на вкладку — сразу подтянуть свежие данные
   });
   // При возврате фокуса на окно — тоже обновить (логотип мог поменяться на другом устройстве)
   window.addEventListener('focus', () => {
     if (!window.SupabaseAdapter || !window.SupabaseAdapter.enabled()) return;
     try { syncGroupsLight().catch(() => {}); } catch (e) {}
     pullShared();
+    pullStudentsLight().catch(() => {});
   });
 }
 init();

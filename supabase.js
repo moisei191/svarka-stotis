@@ -316,6 +316,52 @@
     } catch (e) { return false; }
   }
 
+  // ---------- лёгкая синхронизация данных студентов ----------
+  // Результаты, ответы на экзамены, выданные билеты, сообщения, ежедневные
+  // задания, оценки словаря и список студентов лежат в ОТДЕЛЬНОЙ маленькой
+  // строке (key='students') — так же, как список групп (key='groups').
+  // Полное состояние (key='state') содержит логотип ~8 КБ и материалы и
+  // пишется на телефоне 20+ секунд (или рвётся) — поэтому ответы студентов
+  // до преподавателя не доходили. Студенческие данные — это несколько
+  // килобайт без картинок, они пишутся «наперегонки» и доходят надёжно.
+  async function readStudents() {
+    const c = cfg();
+    if (!c) return null;
+    const url = c.url + '/rest/v1/app_state?key=eq.students&select=value';
+    const opts = { headers: H(c) };
+    // Читаем наперегонки (два одинаковых GET с зазором 2 с).
+    const res = await race(url, [
+      { url, opts, delay: 0 },
+      { url, opts, delay: 2000 }
+    ], 20000);
+    if (!res.ok) throw new Error('Supabase read students: ' + res.status);
+    let rows = [];
+    try { rows = JSON.parse(res.text || '[]'); } catch (e) {}
+    if (!rows.length) return null;   // строки ещё нет — «база по студентам пуста»
+    return rows[0].value;
+  }
+  async function writeStudents(value) {
+    const c = cfg();
+    if (!c) return false;
+    try {
+      const wurl = c.url + '/rest/v1/app_state?on_conflict=key';
+      const body = JSON.stringify({ key: 'students', value });
+      const opts = {
+        method: 'POST',
+        headers: { ...H(c), 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
+        body,
+        keepalive: false
+      };
+      // Запись «наперегонки»: два одинаковых POST с зазором 3 с, первый
+      // успешный побеждает. Оба идемпотентны — дубль безопасен.
+      const res = await light(() => race(wurl, [
+        { url: wurl, opts, delay: 0 },
+        { url: wurl, opts, delay: 3000 }
+      ], 30000), 'w');
+      return !!res.ok;
+    } catch (e) { return false; }
+  }
+
   // ---------- умное слияние состояний ----------
   // base   — состояние, каким мы его последний раз видели в общей базе
   // local  — наши текущие данные
@@ -459,5 +505,5 @@
   // Диагностика сетевого слоя (для отладки синхронизации)
   function debug() { return { busy, queue: queue.length }; }
 
-  window.SupabaseAdapter = { enabled, readState, writeState, readGroups, readGroupsJsonFresh, writeGroups, groupsDiag, mergeWrite, mergeStates, listAnswers, insertAnswer, debug };
+  window.SupabaseAdapter = { enabled, readState, writeState, readStudents, writeStudents, readGroups, readGroupsJsonFresh, writeGroups, groupsDiag, mergeWrite, mergeStates, listAnswers, insertAnswer, debug };
 })();
