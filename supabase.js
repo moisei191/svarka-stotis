@@ -112,20 +112,30 @@
     if (kind === 'w') writeChain = next; else readChain = next;
     return p;
   }
+  // Диагностика последнего чтения групп (что и почему не пришло) — показывается
+  // пользователю на экране входа, чтобы понять причину (сеть/ошибка сервера).
+  let gDiag = { at: 0, ok: null, err: '', ms: 0 };
   async function readGroups() {
     const c = cfg();
     if (!c) return null;
+    const t0 = Date.now();
     try {
       // Одна попытка 15 с: повтор делает опрос (раз в 6 с), а не эта функция —
       // иначе таймауты складывались бы и телефон долго ждал.
       const res = await light(() => request(c.url + '/rest/v1/app_state?key=eq.groups&select=value', { headers: H(c) }, 1, 15000), 'r');
-      if (!res.ok) return null;
-      const rows = JSON.parse(res.text || '[]');
+      if (!res.ok) { gDiag = { at: Date.now(), ok: false, err: 'HTTP ' + res.status, ms: Date.now() - t0 }; return null; }
+      let rows = [];
+      try { rows = JSON.parse(res.text || '[]'); } catch (e) { gDiag = { at: Date.now(), ok: false, err: 'ответ не JSON', ms: Date.now() - t0 }; return null; }
       const v = rows[0] && rows[0].value;
-      if (!v || !Array.isArray(v.groups)) return null;
+      if (!v || !Array.isArray(v.groups)) { gDiag = { at: Date.now(), ok: false, err: 'нет строки групп в базе', ms: Date.now() - t0 }; return null; }
+      gDiag = { at: Date.now(), ok: true, err: '', ms: Date.now() - t0 };
       return { groups: v.groups.map(x => String(x || '').trim()).filter(Boolean), at: Number(v.at || 0) };
-    } catch (e) { return null; }
+    } catch (e) {
+      gDiag = { at: Date.now(), ok: false, err: String((e && (e.name || e.message)) || e || 'network error'), ms: Date.now() - t0 };
+      return null;
+    }
   }
+  function groupsDiag() { return gDiag; }
   async function writeGroups(groups, at) {
     const c = cfg();
     if (!c) return false;
@@ -285,5 +295,5 @@
   // Диагностика сетевого слоя (для отладки синхронизации)
   function debug() { return { busy, queue: queue.length }; }
 
-  window.SupabaseAdapter = { enabled, readState, writeState, readGroups, writeGroups, mergeWrite, mergeStates, listAnswers, insertAnswer, debug };
+  window.SupabaseAdapter = { enabled, readState, writeState, readGroups, writeGroups, groupsDiag, mergeWrite, mergeStates, listAnswers, insertAnswer, debug };
 })();

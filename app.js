@@ -298,16 +298,16 @@ async function pushShared() {
       const bytes = JSON.stringify(snapshot).length;
       const remote = await A.readState();
       const remoteN = normalizeState(remote);
-      // Лёгкая строка групп могла быть записана позже основного состояния
-      // (маленький запрос прошёл, а большой — нет). Не затираем её.
+      // Лёгкая строка групп — источник истины по списку групп. Не затираем её
+      // старым состоянием: если своих неотправленных правок групп нет — берём
+      // список оттуда (метки времени не сравниваем, часы телефона могут врать).
       try {
         const lg = await A.readGroups();
         if (lg && Array.isArray(lg.groups)) {
-          if (Number(lg.at || 0) > Number(remoteN.groupsAt || 0)) {
-            remoteN.groups = lg.groups.slice();
-            remoteN.groupsAt = Number(lg.at || 0);
-          }
-          if (Number(lg.at || 0) > Number(snapshot.groupsAt || 0)) {
+          remoteN.groups = lg.groups.slice();
+          remoteN.groupsAt = Number(lg.at || 0);
+          const ownEdit = groupsDirty || groupsSyncRunning;
+          if (!ownEdit) {
             snapshot.groups = lg.groups.slice();
             snapshot.groupsAt = Number(lg.at || 0);
           }
@@ -386,18 +386,19 @@ async function pullSharedInner() {
   try {
     const remote = await A.readState();
     if (!remote) return;
-    // Лёгкая строка групп могла быть обновлена позже основного состояния
-    // (телефон с медленной связью успевает записать маленькую строку, а
-    // полное состояние — нет). Учитываем её как источник истины по группам.
+    // Лёгкая строка групп — единственный источник истины по списку групп
+    // (не сравниваем метки времени: часы телефона могут спешить, и его старая
+    // копия навсегда считалась бы «новее» базы).
     let lg = null;
     try { lg = await A.readGroups(); } catch (e) {}
-    if (lg && Array.isArray(lg.groups) && Number(lg.at || 0) > Number(remote.groupsAt || 0)) {
+    if (lg && Array.isArray(lg.groups)) {
       remote.groups = lg.groups.slice();
       remote.groupsAt = Number(lg.at || 0);
     }
     const mySnapshot = JSON.parse(JSON.stringify(state));
     delete mySnapshot.session;
-    if (lg && Array.isArray(lg.groups) && Number(lg.at || 0) > Number(mySnapshot.groupsAt || 0)) {
+    if (lg && Array.isArray(lg.groups) && !groupsDirty && !groupsSyncRunning) {
+      // Своих неотправленных правок нет — берём список из базы.
       mySnapshot.groups = lg.groups.slice();
       mySnapshot.groupsAt = Number(lg.at || 0);
     }
@@ -465,9 +466,21 @@ async function loadShared() {
     const remote = await A.readState();
     if (remote && typeof remote === 'object') {
       const localSession = state.session;
+      // Список групп берём из лёгкой строки (источник истины) — и в «общую
+      // базу», и в локальный снимок (если своих неотправленных правок нет).
+      let lg = null;
+      try { lg = await A.readGroups(); } catch (e) {}
+      if (lg && Array.isArray(lg.groups)) {
+        remote.groups = lg.groups.slice();
+        remote.groupsAt = Number(lg.at || 0);
+      }
       // Берём СВЕЖИЙ локальный снимок (мог измениться, пока шёл запрос).
       const localNow = JSON.parse(JSON.stringify(state));
       delete localNow.session;
+      if (lg && Array.isArray(lg.groups) && !groupsDirty && !groupsSyncRunning) {
+        localNow.groups = lg.groups.slice();
+        localNow.groupsAt = Number(lg.at || 0);
+      }
       // sharedBase — состояние общей базы, каким мы его видели раньше.
       // При первом входе это null → слияние «осторожное»: локальные непустые
       // значения (логотип, баннер) не теряются, даже если в базе их ещё нет.
@@ -675,6 +688,7 @@ function groupsLocalApply(op) {
 
 let groupsSyncRunning = false;
 let groupsDirty = false;                 // есть локальные изменения, ещё не доставленные в базу
+let groupsFailCount = 0;                 // сколько раз подряд не удалось записать
 let groupsRetryTimer = null;
 let groupsSyncState = { ok: null, ts: 0 };   // для надписи о состоянии отправки
 
@@ -688,6 +702,19 @@ function groupsSyncText() {
 function updateGroupsSyncInfo() {
   const el = document.getElementById('groupsSyncInfo');
   if (el) el.textContent = groupsSyncText();
+  const el2 = document.getElementById('authGroupsInfo');
+  if (el2) el2.textContent = authGroupsStatusText();
+}
+
+// Краткая строка для экрана входа: откуда список групп и дошла ли связь.
+function authGroupsStatusText() {
+  const A = window.SupabaseAdapter;
+  const n = (state.groups || []).length;
+  if (!A || !A.enabled()) return n ? ('Групп в списке: ' + n) : 'Групп пока нет — введите группу вручную';
+  const d = A.groupsDiag ? A.groupsDiag() : null;
+  if (!d || !d.at) return 'Групп в списке: ' + n + ' · запрашиваем общую базу…';
+  if (d.ok) return 'Групп в списке: ' + n + ' · связь с базой есть (' + Math.round(d.ms / 100) / 10 + ' с назад)';
+  return 'Групп в списке: ' + n + ' · НЕТ СВЯЗИ с базой: ' + (d.err || 'ошибка');
 }
 
 // Ставит изменение в очередь и запускает фоновую отправку (не ждём).
@@ -717,12 +744,21 @@ async function runGroupsSync() {
       const wrote = await A.writeGroups(groups, at);
       if (!wrote) {
         groupsDirty = true;
+        groupsFailCount++;
         groupsSyncState = { ok: false, ts: Date.now() };
         updateGroupsSyncInfo();
         if (groupsRetryTimer) clearTimeout(groupsRetryTimer);
         groupsRetryTimer = setTimeout(() => { groupsRetryTimer = null; runGroupsSync(); }, 5000);
+        // Если писать не удаётся долго (сеть на телефоне), отпускаем «свою»
+        // версию: пусть список подтянется из базы (там он свежее).
+        if (groupsFailCount >= 4) {
+          groupsDirty = false;
+          groupsFailCount = 0;
+          try { syncGroupsLight(true); } catch (e) {}
+        }
         return;
       }
+      groupsFailCount = 0;
       groupsSyncState = { ok: true, ts: Date.now() };
       updateGroupsSyncInfo();
       // Основное состояние (для логотипа, курсов и т.д.) — тоже в фоне.
@@ -730,6 +766,7 @@ async function runGroupsSync() {
     }
   } catch (e) {
     groupsDirty = true;
+    groupsFailCount++;
     groupsSyncState = { ok: false, ts: Date.now() };
     updateGroupsSyncInfo();
     if (groupsRetryTimer) clearTimeout(groupsRetryTimer);
@@ -742,9 +779,6 @@ async function runGroupsSync() {
 async function syncGroupsLight(force) {
   const A = window.SupabaseAdapter;
   if (!A || !A.enabled()) return false;
-  // Пока свои изменения не дошли до базы — не подтягиваем чужое (затрёт наше).
-  // Но принудительное «Обновить сейчас» (force) читает всё равно.
-  if (!force && (groupsDirty || groupsSyncRunning)) return false;
   if (syncGroupsLight._busy) return false;   // защита от наслаивания/рекурсии
   syncGroupsLight._busy = true;
   try {
@@ -755,19 +789,24 @@ async function syncGroupsLight(force) {
 
 async function syncGroupsLightInner(A, force) {
   const lg = await A.readGroups();
-  if (!lg || !Array.isArray(lg.groups)) return false;
+  if (!lg || !Array.isArray(lg.groups)) { updateGroupsSyncInfo(); return false; }
   const at = Number(lg.at || 0);
-  const localAt = Number(state.groupsAt || 0);
   const localGroups = (state.groups || []).map(x => String(x || '').trim()).filter(Boolean);
-  const same = (at === localAt) && JSON.stringify(lg.groups) === JSON.stringify(localGroups);
-  if (same) return false;
-  // Если локальная версия новее (например, её изменили и записали только в
-  // основное состояние) — обновляем лёгкую строку, а не затираем локальное.
-  if (at < localAt) {
-    A.writeGroups(localGroups, localAt).catch(() => {});
+  // Список групп в общей базе — единственный источник истины. Никаких
+  // сравнений «чей timestamp новее»: если часы телефона спешат, его старая
+  // копия списка навсегда считалась бы «новее» базы и никогда не обновилась.
+  // Свои неотправленные изменения не трогаем — вдруг это ещё не ушло в базу.
+  const ownEdit = !force && (groupsDirty || groupsSyncRunning);
+  if (ownEdit) { updateGroupsSyncInfo(); return false; }
+  if (JSON.stringify(lg.groups) === JSON.stringify(localGroups)) {
+    state.groupsAt = at;
+    try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
+    updateGroupsSyncInfo();
     return false;
   }
-  // Общая база — источник истины для списка групп (там его ведёт преподаватель).
+  // Принимаем список из общей базы.
+  groupsDirty = false;
+  if (groupsRetryTimer) { clearTimeout(groupsRetryTimer); groupsRetryTimer = null; }
   state.groups = lg.groups.slice();
   state.groupsAt = at;
   try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
@@ -787,6 +826,7 @@ async function syncGroupsLightInner(A, force) {
     const modalOpen = !document.getElementById('modalBg')?.hidden;
     if (!typing && !modalOpen) renderScreen();
   }
+  updateGroupsSyncInfo();
   return true;
 }
 
@@ -1028,7 +1068,9 @@ function renderAuth() {
       <input id="stName" placeholder="Например: Иванов Иван" />
       <label class="field">🏫 Группа</label>
       ${groupFieldHtml()}
+      <p class="small muted" id="authGroupsInfo" style="margin:6px 0 0">${esc(authGroupsStatusText())}</p>
       <button class="btn primary block mt" onclick="studentEnter(document.getElementById('stName').value, document.getElementById('stGroup').value)">Продолжить как студент</button>
+      <button class="btn ghost sm block mt" onclick="refreshGroupsNow()">🔄 Обновить список групп</button>
       <p class="small muted" style="text-align:center">Регистрация не нужна — прогресс запомнится по вашему имени и группе.</p>
 
       <div class="mt" style="border-top:1px solid var(--line); padding-top:14px">
@@ -4396,6 +4438,10 @@ function init() {
 
   // Подгружаем общую базу в фоне (НЕ блокируем отрисовку) и обновляем экран после
   if (window.SupabaseAdapter && window.SupabaseAdapter.enabled()) {
+    // Опрос запускаем СРАЗУ: раньше он начинался только после того, как
+    // закончится чтение всего состояния (на телефоне это могло длиться
+    // десятки секунд и тогда опрос групп вообще не стартовал).
+    startSharedPolling();
     loadShared().then((res) => {
       if (res === 'empty') {
         // общая база ещё пуста — сохраним в неё текущие данные
@@ -4406,9 +4452,8 @@ function init() {
         document.body.className = state.theme === 'light' ? 'light' : '';
         render();
       }
-      startSharedPolling();
       shrinkStoredImages();   // большие логотип/баннер → сжать и дослать в базу
-    }).catch(() => { startSharedPolling(); });
+    }).catch(() => {});
   }
   // При уходе со страницы — дослать несохранённые данные
   window.addEventListener('pagehide', () => { if (window.SupabaseAdapter && window.SupabaseAdapter.enabled()) flushShared(); });
