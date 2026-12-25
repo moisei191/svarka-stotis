@@ -1,1 +1,1 @@
-{"users":[{"id":"admin","name":"Преподаватель","login":"admin","pass":"admin123","role":"admin"}],"results":[],"examAttempts":[],"examIssued":[],"feedback":[],"daily":{},"dictMarks":[],"prizes":[],"at":0}
+{"users":[{"id":"admin","name":"Преподаватель","pass":"admin123","role":"admin","login":"admin"}],"results":[],"examAttempts":[],"examIssued":[],"feedback":[],"daily":{},"dictMarks":[],"prizes":[],"at":0}
