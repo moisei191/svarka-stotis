@@ -60,7 +60,12 @@
   }
   function enabled() { return !!cfg(); }
 
-  const H = (c) => ({ apikey: c.key, Authorization: 'Bearer ' + c.key });
+  // Для анонимного (publishable) ключа Supabase достаточно одного заголовка
+  // apikey. Заголовок Authorization: Bearer в этой сети заставлял запросы
+  // (особенно POST) висеть и обрываться, из-за чего ответы студентов не
+  // доезжали: GET с Authorization шёл 25 с, POST — рвался, а без него тот же
+  // POST проходил за ~5 с.
+  const H = (c) => ({ apikey: c.key });
 
   async function readState() {
     const c = cfg();
