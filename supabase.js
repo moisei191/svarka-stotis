@@ -332,8 +332,8 @@
     // Читаем наперегонки (два одинаковых GET с зазором 2 с).
     const res = await race(url, [
       { url, opts, delay: 0 },
-      { url, opts, delay: 2000 }
-    ], 20000);
+      { url, opts, delay: 1500 }
+    ], 8000);
     if (!res.ok) throw new Error('Supabase read students: ' + res.status);
     let rows = [];
     try { rows = JSON.parse(res.text || '[]'); } catch (e) {}
@@ -352,12 +352,14 @@
         body,
         keepalive: false
       };
-      // Запись «наперегонки»: два одинаковых POST с зазором 3 с, первый
-      // успешный побеждает. Оба идемпотентны — дубль безопасен.
+      // Запись «наперегонки»: два одинаковых POST с зазором 2 с, первый
+      // успешный побеждает. Оба идемпотентны — дубль безопасен. Таймаут
+      // короткий (10 с): при обрыве не висим 30 секунд, а быстро пробуем
+      // ещё раз (автоповтор делает pushStudentsLight).
       const res = await light(() => race(wurl, [
         { url: wurl, opts, delay: 0 },
-        { url: wurl, opts, delay: 3000 }
-      ], 30000), 'w');
+        { url: wurl, opts, delay: 2000 }
+      ], 10000), 'w');
       return !!res.ok;
     } catch (e) { return false; }
   }

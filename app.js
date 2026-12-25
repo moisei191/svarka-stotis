@@ -302,6 +302,13 @@ async function pushShared() {
   if (!A || !A.enabled()) return;
   // Если запись уже идёт — просто попросим повторить после неё (без перезаписи состояния)
   if (sharedSaving) { sharedDirty = true; return; }
+  // РАННИЙ ВЫХОД: тяжёлое состояние (логотип/материалы/настройки) не менялось —
+  // значит менять строку key=state не нужно (данные студентов ушли лёгким
+  // каналом). Иначе медленное чтение 12 КБ на слабой сети «зависало» страницу
+  // на 20–30 секунд при каждом ответе/оценке.
+  if (stateKey(heavySlice(state)) === stateKey(heavySlice(sharedBase || {}))) {
+    return;
+  }
   sharedSaving = true;
   try {
     for (;;) {
@@ -553,6 +560,8 @@ let studentsBase = null;      // последнее известное сост�
 let studentsSaveTimer = null;
 let studentsSaving = false;
 let studentsDirty = false;
+let studentsRetryTimer = null;
+let studentsFailCount = 0;
 
 function loadStudentsBase() {
   try {
@@ -636,11 +645,23 @@ async function pushStudentsLight() {
       const local = studentsSlice(state);
       let remote;
       try { remote = await A.readStudents(); }
-      catch (e) { return; }   // не прочитали удалённую строку — не пишем вслепую (повторим позже)
+      catch (e) { throw e; }   // не прочитали — ниже планируем повтор
       const merged = mergeStudents(studentsBase || {}, local, remote || {});
       const ok = await A.writeStudents(merged);
-      if (ok) rememberStudentsBase(merged);
+      if (!ok) throw new Error('students write failed');
+      rememberStudentsBase(merged);
+      studentsFailCount = 0;
+      if (studentsRetryTimer) { clearTimeout(studentsRetryTimer); studentsRetryTimer = null; }
       if (!studentsDirty) break;
+    }
+  } catch (e) {
+    // Сеть рваная: обрыв не должен терять данные — повторяем с нарастающей
+    // паузой (до 6 попыток), как и у тяжёлого канала.
+    studentsFailCount++;
+    if (studentsFailCount <= 6 && A.enabled()) {
+      const delay = Math.min(30000, 1200 * Math.pow(1.7, studentsFailCount - 1));
+      if (studentsRetryTimer) clearTimeout(studentsRetryTimer);
+      studentsRetryTimer = setTimeout(() => { studentsRetryTimer = null; pushStudentsLight(); }, delay);
     }
   } finally { studentsSaving = false; }
 }
