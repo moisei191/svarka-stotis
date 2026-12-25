@@ -333,26 +333,33 @@ async function pushShared() {
       // локальный снимок не должен «продвигать» старый список с новой меткой.
       snapshot.groups = remoteN.groups || [];
       snapshot.groupsAt = remoteN.groupsAt || 0;
-      const merged = A.mergeStates(sharedBase, snapshot, remoteN);
+      // ДАННЫЕ СТУДЕНТОВ владеет ТОЛЬКО лёгкая строка key=students. Тяжёлый
+      // канал (state) их не читает и не пишет — иначе устаревшая копия из
+      // state затрёт свежий ответ/студента (это и была потеря данных).
+      const heavyBase = stripStudentFields(sharedBase);
+      const heavySnap = stripStudentFields(snapshot);
+      const heavyRemote = stripStudentFields(remoteN);
+      const merged = A.mergeStates(heavyBase, heavySnap, heavyRemote);
       // БЫСТРАЯ ОТСЕЧКА: если изменились ТОЛЬКО данные студентов (оценки,
       // ответы, сообщения) — они уже ушли лёгким каналом key=students, и
-      // тяжёлую 12-КБ запись state писать не нужно. Это убирает «долгое
-      // обновление» на каждом действии преподавателя.
-      const heavyChanged = stateKey(heavySlice(merged)) !== stateKey(heavySlice(remoteN));
+      // тяжёлую запись state писать не нужно.
+      const heavyChanged = stateKey(merged) !== stateKey(heavyRemote);
       if (heavyChanged) {
         await A.writeState(merged);
       }
       lastSync = { ts: Date.now(), ok: true, error: '', bytes };
       sharedFailCount = 0;
       if (sharedRetryTimer) { clearTimeout(sharedRetryTimer); sharedRetryTimer = null; }
-      rememberSharedBase(normalizeState(merged));
+      rememberSharedBase(stripStudentFields(normalizeState(merged)));
 
       // Пока шла запись, пользователь мог что-то изменить (например, загрузить логотип).
-      // НЕ затираем такие изменения старым снимком — объединяем.
+      // НЕ затираем такие изменения старым снимком — объединяем, но сохраняем
+      // локальные данные студентов (ими владеет лёгкий канал).
       const current = JSON.parse(JSON.stringify(state));
       const sess = state.session;
-      const final = A.mergeStates(snapshot, current, merged);
-      state = JSON.parse(JSON.stringify(final));
+      const finalHeavy = A.mergeStates(heavySnap, stripStudentFields(current), merged);
+      const stu = studentsSlice(current);
+      state = JSON.parse(JSON.stringify({ ...finalHeavy, ...stu }));
       migrate();
       state.session = sess;
       try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
@@ -446,13 +453,18 @@ async function pullSharedInner() {
       mySnapshot.groups = lg.groups.slice();
       mySnapshot.groupsAt = Number(lg.at || 0);
     }
-    const merged = A.mergeStates(sharedBase, mySnapshot, remote);
+    // Данные студентов владеет ТОЛЬКО лёгкая строка. Тяжёлое слияние их не
+    // трогает, чтобы устаревшая копия из state не затёрла свежие ответы.
+    const heavyBase = stripStudentFields(sharedBase);
+    const heavyMy = stripStudentFields(mySnapshot);
+    const heavyRemote = stripStudentFields(remote);
+    const merged = A.mergeStates(heavyBase, heavyMy, heavyRemote);
     // Сравниваем НОРМАЛИЗОВАННЫЕ состояния (с докатанными полями). Иначе новые
     // поля (groups и др.), которых ещё нет в базе, на каждом опросе выглядели
     // бы как изменение и слали бесконечные записи (шторм запросов).
     const mergedN = normalizeState(merged);
-    const myN = normalizeState(mySnapshot);
-    const remoteN = normalizeState(remote);
+    const myN = normalizeState(heavyMy);
+    const remoteN = normalizeState(heavyRemote);
     const changed = stateKey(mergedN) !== stateKey(myN);
     rememberSharedBase(remoteN);
     // Строку групп пишет ТОЛЬКО очередь действий (runGroupsSync: «добавить»/
@@ -462,7 +474,8 @@ async function pullSharedInner() {
     if (stateKey(mergedN) !== stateKey(remoteN)) scheduleSharedSave();
     if (changed) {
       const sess = state.session;
-      state = JSON.parse(JSON.stringify(merged));
+      const stu = studentsSlice(state);   // сохраняем свои студенческие данные
+      state = JSON.parse(JSON.stringify({ ...merged, ...stu }));
       migrate();
       state.session = sess;
       try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
@@ -524,11 +537,17 @@ async function loadShared() {
       // sharedBase — состояние общей базы, каким мы его видели раньше.
       // При первом входе это null → слияние «осторожное»: локальные непустые
       // значения (логотип, баннер) не теряются, даже если в базе их ещё нет.
-      const merged = A.mergeStates(sharedBase, localNow, remote);
+      // Данные студентов владеет ТОЛЬКО лёгкая строка — тяжёлое слияние их
+      // не трогает, чтобы не затереть свежие ответы устаревшей копией из state.
+      const heavyBase = stripStudentFields(sharedBase);
+      const heavyLocal = stripStudentFields(localNow);
+      const heavyRemote = stripStudentFields(remote);
+      const merged = A.mergeStates(heavyBase, heavyLocal, heavyRemote);
       const mergedN = normalizeState(merged);
-      const remoteN = normalizeState(remote);
+      const remoteN = normalizeState(heavyRemote);
       rememberSharedBase(remoteN);
-      state = JSON.parse(JSON.stringify(mergedN));
+      const stu = studentsSlice(state);   // свои студенческие данные не теряем
+      state = JSON.parse(JSON.stringify({ ...mergedN, ...stu }));
       migrate();
       state.session = localSession || null; // вход — только локальный
       try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) {}
@@ -596,6 +615,14 @@ function heavySlice(src) {
   const out = { ...src };
   for (const f of STUDENT_FIELDS) delete out[f];
   delete out.groups; delete out.groupsAt; delete out.session;
+  return out;
+}
+// Убрать студенческие поля из объекта (для тяжёлых слияний) и вернуть копию
+// без них. Тяжёлый канал (state) НЕ владеет данными студентов — ими владеет
+// лёгкая строка students, иначе устаревшая копия из state затрёт свежий ответ.
+function stripStudentFields(obj) {
+  const out = { ...(obj || {}) };
+  for (const f of STUDENT_FIELDS) delete out[f];
   return out;
 }
 
