@@ -676,10 +676,15 @@ async function pushStudentsLight() {
     for (;;) {
       studentsDirty = false;
       const local = studentsSlice(state);
-      let remote;
+      let remote = null;
+      // Читаем свежий снимок для честного трёхстороннего слияния. Если сеть
+      // рвётся — НЕ блокируем запись навсегда: пишем по последней известной
+      // базе (studentsBase). Так сообщение/ответ доедет, а редкое пропускное
+      // окно с одновременной правкой закрывает следующий цикл опроса.
       try { remote = await A.readStudents(); }
-      catch (e) { throw e; }   // не прочитали — ниже планируем повтор
-      const merged = mergeStudents(studentsBase || {}, local, remote || {});
+      catch (e) { remote = null; }
+      const base = studentsBase || {};
+      const merged = mergeStudents(base, local, remote || base);
       const ok = await A.writeStudents(merged);
       if (!ok) throw new Error('students write failed');
       rememberStudentsBase(merged);
@@ -707,23 +712,32 @@ function flushStudents() {
   return pushStudentsLight().catch(() => {});
 }
 
-// Подтянуть свежие студенческие данные из общей базы (для преподавателя).
+// Подтянуть свежие студенческие данные из общей базы.
+let studentsPulling = false;
 async function pullStudentsLight() {
   const A = window.SupabaseAdapter;
   if (!A || !A.enabled() || !A.readStudents) return;
-  if (studentsSaving) return;
-  let remote;
-  try { remote = await A.readStudents(); } catch (e) { return; }
-  if (!remote) return;
-  const local = studentsSlice(state);
-  const merged = mergeStudents(studentsBase || {}, local, remote);
-  rememberStudentsBase(remote);
-  const before = stateKey(studentsSlice(state));
-  applyStudentsSlice(merged);
-  if (stateKey(studentsSlice(state)) !== before) {
-    const ae = document.activeElement;
-    const typing = ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName || '');
-    if (!typing) render();
+  // Не наслаиваем чтения: медленная сеть (9–15 с на ответ) + частый опрос
+  // создавали вал перекрывающихся запросов, которые забивали соединение и
+  // мешали записи студента. Один опрос в каждый момент времени.
+  if (studentsSaving || studentsPulling) return;
+  studentsPulling = true;
+  try {
+    let remote;
+    try { remote = await A.readStudents(); } catch (e) { return; }
+    if (!remote) return;
+    const local = studentsSlice(state);
+    const merged = mergeStudents(studentsBase || {}, local, remote);
+    rememberStudentsBase(remote);
+    const before = stateKey(studentsSlice(state));
+    applyStudentsSlice(merged);
+    if (stateKey(studentsSlice(state)) !== before) {
+      const ae = document.activeElement;
+      const typing = ae && /^(INPUT|TEXTAREA|SELECT)$/.test(ae.tagName || '');
+      if (!typing) render();
+    }
+  } finally {
+    studentsPulling = false;
   }
 }
 
