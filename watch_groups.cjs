@@ -60,8 +60,15 @@ function valueSig(key, value) {
       : [];
     return JSON.stringify(g) + '@' + (Number(value && value.at || 0));
   }
-  // students: всё содержимое + метка at
-  return JSON.stringify(value) + '@' + (Number(value && value.at || 0));
+  // students: только поля данных (без метки at), в фиксированном порядке. Это даёт
+  // стабильную сигнатуру: публикуем students.json только когда реально изменились
+  // данные, а не метка времени.
+  const v = value || {};
+  const pick = {};
+  for (const f of ['users', 'results', 'examAttempts', 'examIssued', 'feedback', 'daily', 'dictMarks', 'prizes']) {
+    pick[f] = v[f] !== undefined ? v[f] : (f === 'daily' ? {} : []);
+  }
+  return JSON.stringify(pick);
 }
 
 function normalizeForFile(key, value) {
@@ -77,7 +84,9 @@ function normalizeForFile(key, value) {
   for (const f of ['users', 'results', 'examAttempts', 'examIssued', 'feedback', 'daily', 'dictMarks', 'prizes']) {
     out[f] = v[f] !== undefined ? v[f] : (f === 'daily' ? {} : []);
   }
-  out.at = Number(v.at || 0);
+  // Свежесть резерва — по времени публикации: телефон сравнивает именно её,
+  // чтобы понять, какую копию брать (raw с CDN-кэшем или свежий Contents API).
+  out.at = Date.now();
   return out;
 }
 
@@ -137,9 +146,19 @@ async function tickRow(key) {
 }
 
 log('watcher запущен. токен:', TOKEN ? ('есть, ' + TOKEN.length + ' симв.') : 'НЕТ');
+let tickBusy = false;
 async function tick() {
-  await tickRow('groups');
-  await tickRow('students');
+  // Не наслаиваем тики: публикация groups+students (GET sha + PUT) на медленной
+  // сети занимает 2–4 с, а интервал 2 с — из-за этого раньше два тика шли
+  // параллельно и один и тот же файл публиковался дважды.
+  if (tickBusy) return;
+  tickBusy = true;
+  try {
+    await tickRow('groups');
+    await tickRow('students');
+  } finally {
+    tickBusy = false;
+  }
 }
 tick();
 setInterval(tick, INTERVAL);
