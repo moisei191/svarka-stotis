@@ -397,16 +397,30 @@
     // с «пустой» базой и запись затёрла бы чужих студентов, которых мы не
     // смогли прочитать. Поэтому здесь null — только честный «200 + нет строк».
   }
-  // Чтение данных студентов для ПОКАЗА (опрос): сначала Supabase, при обрыве —
-  // резерв students.json с GitHub. Телефон преподавателя Supabase часто не
-  // достаёт (при этом GitHub у него работает — на нём держится список групп),
-  // поэтому без резерва телефон видел пустой список. Резерв публикуется
-  // компьютером преподавателя и обновляется свежими данными.
+  // Чтение данных студентов для ПОКАЗА (опрос): сначала ПРОБУЕМ Supabase
+  // коротко (~4 с). Если не успел — мгновенно читаем резерв students.json
+  // с GitHub. Телефон преподавателя Supabase часто не достаёт (при этом
+  // GitHub у него работает — на нём держится список групп), поэтому без
+  // резерва телефон видел пустой список. Самый свежий резерв публикуется
+  // GitHub Actions каждые 3 минуты, так что данные успевают подтянуться.
   async function readStudentsAny() {
-    try {
-      const v = await readStudents();
-      if (v) return v;
-    } catch (e) { /* supabase не ответил — идём в резерв */ }
+    const c = cfg();
+    if (c) {
+      const url = c.url + '/rest/v1/app_state?key=eq.students&select=value';
+      const opts = { headers: H(c) };
+      try {
+        // короткий таймаут — не заставляем телефон ждать 20 с
+        const res = await race(url, [
+          { url, opts, delay: 0 },
+          { url, opts, delay: 1200 }
+        ], 4000);
+        if (res.ok) {
+          let rows = [];
+          try { rows = JSON.parse(res.text || '[]'); } catch (e) {}
+          if (rows.length) return rows[0].value;
+        }
+      } catch (e) { /* supabase не ответил быстро — идём в резерв */ }
+    }
     return await readStudentsJson();
   }
   async function writeStudents(value) {
