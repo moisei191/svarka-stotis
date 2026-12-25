@@ -390,17 +390,17 @@ function startSharedPolling() {
     if (document.hidden) return;
     await pullShared();
   }, 15000);
-  // Свежие ответы студентов важны преподавателю на обоих устройствах, поэтому
+  // Свежие ответы студентов и выданные билеты нужны обеим сторонам, поэтому
   // лёгкую строку students (небольшую, без логотипа) опрашиваем ЧАСТО — раз в
-  // 4 секунды. Студенту чужие данные не нужны — экономим его трафик.
+  // 3 секунды. Студенту нужны выданные преподавателем билеты и отметки словаря,
+  // преподавателю — ответы/сообщения студентов. У всех данные обновляются быстро.
   if (!studentsPollTimer) {
     studentsPollTimer = setInterval(() => {
       if (document.hidden) return;
-      if (!isAdmin()) return;
       if (window.SupabaseAdapter && window.SupabaseAdapter.readStudents) {
         pullStudentsLight().catch(() => {});
       }
-    }, 4000);
+    }, 3000);
   }
   // Группы (маленькая строка ~150 байт) опрашиваем часто — раз в 3 секунды.
   // Запасной канал (groups.json через raw.githubusercontent.com) отдаёт

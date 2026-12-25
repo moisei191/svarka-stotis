@@ -376,29 +376,25 @@
   // килобайт без картинок, они пишутся «наперегонки» и доходят надёжно.
   async function readStudents() {
     const c = cfg();
-    // Supabase — источник истины для студенческих данных. Пробуем его с
-    // коротким таймаутом; при обрыве/ошибке читаем резерв students.json с
-    // GitHub (как у групп) — так ответы студентов доходят до преподавателя
-    // даже когда Supabase на его сети недоступен.
-    if (c) {
-      const url = c.url + '/rest/v1/app_state?key=eq.students&select=value';
-      const opts = { headers: H(c) };
-      try {
-        // Читаем наперегонки (два одинаковых GET с зазором 1.5 с).
-        const res = await race(url, [
-          { url, opts, delay: 0 },
-          { url, opts, delay: 1500 }
-        ], 8000);
-        if (res.ok) {
-          let rows = [];
-          try { rows = JSON.parse(res.text || '[]'); } catch (e) {}
-          if (rows.length) return rows[0].value;
-          return null;   // сервер ответил, но строки students ещё нет
-        }
-      } catch (e) { /* упали в резерв ниже */ }
-    }
-    // Резерв: students.json с GitHub (raw + контрольный api.github.com).
-    return await readStudentsJson();
+    if (!c) return null;
+    const url = c.url + '/rest/v1/app_state?key=eq.students&select=value';
+    const opts = { headers: H(c) };
+    // Читаем наперегонки (два одинаковых GET с зазором 1.5 с, короткий
+    // таймаут 8 с). Небольшая строка доезжает даже на телефоне быстро.
+    const res = await race(url, [
+      { url, opts, delay: 0 },
+      { url, opts, delay: 1500 }
+    ], 8000);
+    if (!res.ok) throw new Error('Supabase read students: ' + res.status);
+    let rows = [];
+    try { rows = JSON.parse(res.text || '[]'); } catch (e) {}
+    if (!rows.length) return null;   // сервер ответил, но строки students ещё нет
+    return rows[0].value;
+    // ВАЖНО: при обрыве сети race() бросает исключение, и его НЕЛЬЗЯ глотать
+    // и превращать в null. pushStudentsLight() использует readStudents() для
+    // трёхстороннего слияния: если вернуть null вместо ошибки, слияние пойдёт
+    // с «пустой» базой и запись затёрла бы чужих студентов, которых мы не
+    // смогли прочитать. Поэтому здесь null — только честный «200 + нет строк».
   }
   async function writeStudents(value) {
     const c = cfg();

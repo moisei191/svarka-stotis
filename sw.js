@@ -1,4 +1,4 @@
-const CACHE = 'stotis-v37';
+const CACHE = 'stotis-v38';
 const ASSETS = ['./', './index.html', './manifest.webmanifest', './icon.svg'];
 
 self.addEventListener('install', (e) => {
