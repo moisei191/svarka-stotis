@@ -643,6 +643,11 @@ function mergeStudents(base, local, remote) {
     const bm = new Map(b.map(x => [key(x), x]));
     const lm = new Map(l.map(x => [key(x), x]));
     const out = new Map(r.map(x => [key(x), x]));
+    // Восстанавливаем элементы, которые были в базе и остались локально, но
+    // исчезли из remote: при параллельной записи «последний победил» чужая
+    // порция стёрла наши ответы. Возвращаем их, чтобы одновременные ответы
+    // двух студентов оба сохранялись, а не один затирал другой.
+    for (const [k, v] of bm) if (lm.has(k) && !out.has(k)) out.set(k, v);
     for (const k of bm.keys()) if (!lm.has(k)) out.delete(k);          // локальные удаления
     for (const [k, v] of lm) if (!bm.has(k) || JSON.stringify(bm.get(k)) !== JSON.stringify(v)) out.set(k, v);  // локальные добавления/правки
     return [...out.values()];
@@ -673,24 +678,36 @@ async function pushStudentsLight() {
   if (studentsSaving) { studentsDirty = true; return; }
   studentsSaving = true;
   try {
-    for (;;) {
+    // До 6 раундов. Каждый раунд: читаем сервер, трёхсторонне сливаем, пишем,
+    // затем ПЕРЕЧИТЫВАЕМ сервер и проверяем сходимость. Если за время записи
+    // кто-то ещё успел записать свою порцию (её не было в нашем remote), наша
+    // запись могла затёрть чужой ответ. Перечитывая и досливая, мы догоняем
+    // других — так два студента, ответившие одновременно, оба сохраняются.
+    let base = studentsBase || {};
+    for (let round = 0; round < 6; round++) {
       studentsDirty = false;
       const local = studentsSlice(state);
-      let remote = null;
-      // Читаем свежий снимок для честного трёхстороннего слияния. Если сеть
-      // рвётся — НЕ блокируем запись навсегда: пишем по последней известной
-      // базе (studentsBase). Так сообщение/ответ доедет, а редкое пропускное
-      // окно с одновременной правкой закрывает следующий цикл опроса.
+      let remote;
       try { remote = await A.readStudents(); }
       catch (e) { remote = null; }
-      const base = studentsBase || {};
       const merged = mergeStudents(base, local, remote || base);
       const ok = await A.writeStudents(merged);
       if (!ok) throw new Error('students write failed');
+      base = merged;
       rememberStudentsBase(merged);
       studentsFailCount = 0;
       if (studentsRetryTimer) { clearTimeout(studentsRetryTimer); studentsRetryTimer = null; }
-      if (!studentsDirty) break;
+      // Проверка сходимости: перечитываем сервер. Если слияние нашего local
+      // со свежим сервером даёт то же, что мы уже записали — всё сошлось.
+      let verify = null;
+      try { verify = await A.readStudents(); } catch (e) { verify = null; }
+      if (!verify) break;
+      const again = mergeStudents(base, local, verify);
+      if (stateKey(again) === stateKey(merged)) break;
+      // Иначе за время нашей записи сервер получил чужую порцию. Не выходим:
+      // следующий раунд перечитает сервер и досольёт недостающее (функция
+      // mergeStudents возвращает элементы, потерянные при параллельной записи).
+      // Огранич. 6 раундов не даёт зациклиться при непрерывном потоке ответов.
     }
   } catch (e) {
     // Сеть рваная: обрыв не должен терять данные — повторяем с нарастающей
