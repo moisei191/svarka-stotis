@@ -724,7 +724,12 @@ async function pullStudentsLight() {
   studentsPulling = true;
   try {
     let remote;
-    try { remote = await A.readStudents(); } catch (e) { return; }
+    // Для ПОКАЗА читаем с резервом: телефон преподавателя часто не достаёт
+    // Supabase, но надёжно читает students.json с GitHub (как и список групп).
+    // Запись (pushStudentsLight) по-прежнему идёт строго через Supabase и не
+    // зависит от этого чтения, так что устаревший резерв ничего не стирает.
+    const reader = A.readStudentsAny || A.readStudents;
+    try { remote = await reader(); } catch (e) { return; }
     if (!remote) return;
     const local = studentsSlice(state);
     const merged = mergeStudents(studentsBase || {}, local, remote);

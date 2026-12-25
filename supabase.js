@@ -397,6 +397,18 @@
     // с «пустой» базой и запись затёрла бы чужих студентов, которых мы не
     // смогли прочитать. Поэтому здесь null — только честный «200 + нет строк».
   }
+  // Чтение данных студентов для ПОКАЗА (опрос): сначала Supabase, при обрыве —
+  // резерв students.json с GitHub. Телефон преподавателя Supabase часто не
+  // достаёт (при этом GitHub у него работает — на нём держится список групп),
+  // поэтому без резерва телефон видел пустой список. Резерв публикуется
+  // компьютером преподавателя и обновляется свежими данными.
+  async function readStudentsAny() {
+    try {
+      const v = await readStudents();
+      if (v) return v;
+    } catch (e) { /* supabase не ответил — идём в резерв */ }
+    return await readStudentsJson();
+  }
   async function writeStudents(value) {
     const c = cfg();
     if (!c) return false;
@@ -564,5 +576,5 @@
   // Диагностика сетевого слоя (для отладки синхронизации)
   function debug() { return { busy, queue: queue.length }; }
 
-  window.SupabaseAdapter = { enabled, readState, writeState, readStudents, writeStudents, readGroups, readGroupsJsonFresh, writeGroups, groupsDiag, mergeWrite, mergeStates, listAnswers, insertAnswer, debug };
+  window.SupabaseAdapter = { enabled, readState, writeState, readStudents, readStudentsAny, writeStudents, readGroups, readGroupsJsonFresh, writeGroups, groupsDiag, mergeWrite, mergeStates, listAnswers, insertAnswer, debug };
 })();
