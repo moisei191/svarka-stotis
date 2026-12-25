@@ -203,6 +203,15 @@
   let lastApiCheck = 0;   // время последнего обращения к api.github.com (мс)
   const API_CHECK_MS = 60000;  // 1 раз/мин на устройство: всегда свежий список в пределах минуты, при этом не исчерпываем лимит GitHub-API (60/час).
 
+  // Резервный канал данных студентов: students.json в том же репозитории.
+  // Supabase на некоторых устройствах/сетях нестабилен, а GitHub (raw) доступен
+  // почти всегда — именно он и делает список групп надёжным. Данным студентов
+  // даём такой же запасной путь, чтобы ответы доходили до преподавателя даже
+  // когда Supabase рвётся.
+  const STUDENTS_RAW = 'https://raw.githubusercontent.com/moisei191/svarka-stotis/main/students.json';
+  const STUDENTS_API = 'https://api.github.com/repos/moisei191/svarka-stotis/contents/students.json';
+  let lastStudentsApiCheck = 0;
+
   async function fetchGroupsJson(url, timeoutMs, rawMedia) {
     try {
       const ctrl = new AbortController();
@@ -239,6 +248,47 @@
     if (api) return api;
     // Крайний случай: raw недоступен — пробуем тот же файл на Pages.
     return await fetchGroupsJson('./groups.json', 10000);
+  }
+
+  // ---------- резервный канал данных студентов (students.json) ----------
+  function parseStudentsJson(v) {
+    if (!v || typeof v !== 'object') return null;
+    const out = {};
+    for (const f of ['users', 'results', 'examAttempts', 'examIssued', 'feedback', 'daily', 'dictMarks', 'prizes']) {
+      out[f] = v[f] !== undefined ? v[f] : (f === 'daily' ? {} : []);
+    }
+    out.at = Number(v.at || 0);
+    return out;
+  }
+  async function fetchStudentsJson(url, timeoutMs, rawMedia) {
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), timeoutMs);
+      const headers = {};
+      if (rawMedia) headers['Accept'] = 'application/vnd.github.raw+json';
+      const res = await fetch(url + (url.includes('?') ? '&' : '?') + '_=' + Date.now(), { signal: ctrl.signal, cache: 'no-store', mode: 'cors', headers });
+      const txt = await res.text();
+      clearTimeout(t);
+      if (!res.ok) return null;
+      return parseStudentsJson(JSON.parse(txt));
+    } catch (e) { return null; }
+  }
+  async function readStudentsJson() {
+    // raw всегда, api.github.com раз в 60 с (для свежести мимо CDN-кэша).
+    const jobs = [fetchStudentsJson(STUDENTS_RAW, 12000)];
+    let apiGet = null;
+    if (Date.now() - lastStudentsApiCheck >= API_CHECK_MS) {
+      lastStudentsApiCheck = Date.now();
+      apiGet = fetchStudentsJson(STUDENTS_API, 12000, true);
+      jobs.push(apiGet);
+    }
+    const results = await Promise.all(jobs);
+    const raw = results[0];
+    const api = apiGet ? results[1] : null;
+    if (api && (!raw || api.at >= raw.at)) return api;
+    if (raw) return raw;
+    if (api) return api;
+    return await fetchStudentsJson('./students.json', 10000);
   }
 
   // Принудительно свежее чтение резервного канала: сбрасываем троттлинг и
@@ -326,19 +376,29 @@
   // килобайт без картинок, они пишутся «наперегонки» и доходят надёжно.
   async function readStudents() {
     const c = cfg();
-    if (!c) return null;
-    const url = c.url + '/rest/v1/app_state?key=eq.students&select=value';
-    const opts = { headers: H(c) };
-    // Читаем наперегонки (два одинаковых GET с зазором 2 с).
-    const res = await race(url, [
-      { url, opts, delay: 0 },
-      { url, opts, delay: 1500 }
-    ], 8000);
-    if (!res.ok) throw new Error('Supabase read students: ' + res.status);
-    let rows = [];
-    try { rows = JSON.parse(res.text || '[]'); } catch (e) {}
-    if (!rows.length) return null;   // строки ещё нет — «база по студентам пуста»
-    return rows[0].value;
+    // Supabase — источник истины для студенческих данных. Пробуем его с
+    // коротким таймаутом; при обрыве/ошибке читаем резерв students.json с
+    // GitHub (как у групп) — так ответы студентов доходят до преподавателя
+    // даже когда Supabase на его сети недоступен.
+    if (c) {
+      const url = c.url + '/rest/v1/app_state?key=eq.students&select=value';
+      const opts = { headers: H(c) };
+      try {
+        // Читаем наперегонки (два одинаковых GET с зазором 1.5 с).
+        const res = await race(url, [
+          { url, opts, delay: 0 },
+          { url, opts, delay: 1500 }
+        ], 8000);
+        if (res.ok) {
+          let rows = [];
+          try { rows = JSON.parse(res.text || '[]'); } catch (e) {}
+          if (rows.length) return rows[0].value;
+          return null;   // сервер ответил, но строки students ещё нет
+        }
+      } catch (e) { /* упали в резерв ниже */ }
+    }
+    // Резерв: students.json с GitHub (raw + контрольный api.github.com).
+    return await readStudentsJson();
   }
   async function writeStudents(value) {
     const c = cfg();

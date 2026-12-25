@@ -574,6 +574,10 @@ async function loadShared() {
    доезжают даже на слабой сети телефона.
    ============================================================ */
 const STUDENT_FIELDS = ['users', 'results', 'examAttempts', 'examIssued', 'feedback', 'daily', 'dictMarks', 'prizes'];
+// Поля, которыми владеет ТОЛЬКО лёгкая строка key=students. Список users
+// НЕ входит: он должен оставаться и в строке state (там логин преподавателя
+// и список студентов), иначе чистые устройства не могли войти/видеть список.
+const LIGHT_ONLY_FIELDS = ['results', 'examAttempts', 'examIssued', 'feedback', 'daily', 'dictMarks', 'prizes'];
 const LS_STUDENTS_BASE = 'stotis_students_base';
 let studentsBase = null;      // последнее известное состояние строки students в общей базе
 let studentsSaveTimer = null;
@@ -608,21 +612,23 @@ function studentsSlice(src) {
     prizes: JSON.parse(JSON.stringify(src.prizes || []))
   };
 }
-// «Тяжёлая» часть состояния: всё, КРОМЕ студенческих данных, групп и сессии.
+// «Тяжёлая» часть состояния: всё, КРОМЕ лёгких полей студентов, групп и сессии.
 // По ней решаем, нужно ли писать медленную строку key=state.
+// ВАЖНО: users остаётся в тяжёлой строке (там логин преподавателя и список
+// студентов), иначе чистые устройства не смогут войти и увидеть список.
 function heavySlice(src) {
   src = src || {};
   const out = { ...src };
-  for (const f of STUDENT_FIELDS) delete out[f];
+  for (const f of LIGHT_ONLY_FIELDS) delete out[f];
   delete out.groups; delete out.groupsAt; delete out.session;
   return out;
 }
-// Убрать студенческие поля из объекта (для тяжёлых слияний) и вернуть копию
-// без них. Тяжёлый канал (state) НЕ владеет данными студентов — ими владеет
-// лёгкая строка students, иначе устаревшая копия из state затрёт свежий ответ.
+// Убрать из объекта только лёгкие поля студентов (для тяжёлых слияний).
+// Тяжёлый канал (state) владеет users (логин/список), но НЕ владеет
+// результатами, ответами и сообщениями — ими владеет лёгкая строка students.
 function stripStudentFields(obj) {
   const out = { ...(obj || {}) };
-  for (const f of STUDENT_FIELDS) delete out[f];
+  for (const f of LIGHT_ONLY_FIELDS) delete out[f];
   return out;
 }
 

@@ -12,7 +12,6 @@ const SUPABASE = 'https://sjubroxjvtvsmtncxand.supabase.co';
 const KEY = 'sb_publishable_Qf74QhJbbWwCyedRTTlaoA_ywtOXu1E';
 const OWNER = 'moisei191';
 const REPO = 'svarka-stotis';
-const FILE = 'groups.json';
 const INTERVAL = 2000;
 
 // Токен GitHub берём из .git/config (тот, что уже настроен для push).
@@ -39,19 +38,47 @@ function httpReq(opts, body) {
   });
 }
 
-async function supabaseGroups() {
+async function supabaseRow(key) {
   const r = await httpReq({
     host: 'sjubroxjvtvsmtncxand.supabase.co',
-    path: '/rest/v1/app_state?key=eq.groups&select=value',
+    path: '/rest/v1/app_state?key=eq.' + key + '&select=value',
     method: 'GET', timeout: 25000,
     headers: { apikey: KEY, Authorization: 'Bearer ' + KEY, 'Cache-Control': 'no-cache' }
   });
   if (r.error) return null;
   try {
-    const v = JSON.parse(r.body)[0].value;
-    if (!v || !Array.isArray(v.groups)) return null;
-    return { groups: v.groups.map((g) => String(g).trim()).filter(Boolean), at: Number(v.at || 0) };
+    return JSON.parse(r.body)[0].value;
   } catch (e) { return null; }
+}
+
+// Подпись (сигнатура) значения строки — по ней понимаем, изменилось ли то,
+// что нам важно для публикации (список групп или студенческие данные).
+function valueSig(key, value) {
+  if (key === 'groups') {
+    const g = (value && Array.isArray(value.groups))
+      ? value.groups.map(x => String(x).trim()).filter(Boolean)
+      : [];
+    return JSON.stringify(g) + '@' + (Number(value && value.at || 0));
+  }
+  // students: всё содержимое + метка at
+  return JSON.stringify(value) + '@' + (Number(value && value.at || 0));
+}
+
+function normalizeForFile(key, value) {
+  if (key === 'groups') {
+    const groups = (value && Array.isArray(value.groups))
+      ? value.groups.map(x => String(x).trim()).filter(Boolean)
+      : [];
+    return { groups, at: Number(value && value.at || 0) };
+  }
+  // students: сохраняем все поля как есть (без at внутри, метку кладём отдельно)
+  const v = value || {};
+  const out = {};
+  for (const f of ['users', 'results', 'examAttempts', 'examIssued', 'feedback', 'daily', 'dictMarks', 'prizes']) {
+    out[f] = v[f] !== undefined ? v[f] : (f === 'daily' ? {} : []);
+  }
+  out.at = Number(v.at || 0);
+  return out;
 }
 
 function gh(method, apiPath, body) {
@@ -67,46 +94,52 @@ function gh(method, apiPath, body) {
   }, body ? JSON.stringify(body) : null);
 }
 
-async function publish(content) {
+async function publish(file, content, label) {
   // 1) текущий sha (для обновления существующего файла)
-  const getR = await gh('GET', `/repos/${OWNER}/${REPO}/contents/${FILE}?ref=main`);
+  const getR = await gh('GET', `/repos/${OWNER}/${REPO}/contents/${file}?ref=main`);
   let sha = null;
   try { sha = JSON.parse(getR.body).sha; } catch (e) {}
 
   const body = {
-    message: 'sync groups: ' + JSON.parse(content).groups.join(', '),
+    message: 'sync ' + label + ': ' + file,
     content: Buffer.from(content, 'utf8').toString('base64'),
     branch: 'main'
   };
   if (sha) body.sha = sha;
 
-  const put = await gh('PUT', `/repos/${OWNER}/${REPO}/contents/${FILE}`, body);
+  const put = await gh('PUT', `/repos/${OWNER}/${REPO}/contents/${file}`, body);
   return (put.status >= 200 && put.status < 300);
 }
 
-let lastSig = '';
+const lastSigs = {};   // key -> последняя опубликованная сигнатура
 
-async function tick() {
-  const g = await supabaseGroups();
-  if (!g) return; // сеть/база недоступны — просто ждём следующий тик
-  const sig = JSON.stringify(g.groups) + '@' + g.at;
-  if (sig === lastSig) return; // ничего не поменялось
+async function tickRow(key) {
+  const value = await supabaseRow(key);
+  if (!value) return; // сеть/база недоступны — просто ждём следующий тик
+  const sig = valueSig(key, value);
+  if (sig === lastSigs[key]) return; // ничего не поменялось
 
-  const content = JSON.stringify(g);
-  const localPath = path.join(process.cwd(), FILE);
+  const file = key === 'groups' ? 'groups.json' : 'students.json';
+  const normalized = normalizeForFile(key, value);
+  const content = JSON.stringify(normalized);
+  const localPath = path.join(process.cwd(), file);
   try { fs.writeFileSync(localPath, content); } catch (e) {}
 
-  if (!TOKEN) { log('нет GitHub-токена в .git/config — только локально обновил groups.json'); lastSig = sig; return; }
+  if (!TOKEN) { log('нет GitHub-токена в .git/config — только локально обновил ' + file); lastSigs[key] = sig; return; }
 
-  const ok = await publish(content);
+  const ok = await publish(file, content, key);
   if (ok) {
-    lastSig = sig;
-    log('опубликовано:', g.groups.join(', '), '| at:', g.at);
+    lastSigs[key] = sig;
+    log('опубликовано ' + file + ':', sig.slice(0, 120));
   } else {
-    log('публикация не удалась, повторю через интервал');
+    log('публикация ' + file + ' не удалась, повторю через интервал');
   }
 }
 
 log('watcher запущен. токен:', TOKEN ? ('есть, ' + TOKEN.length + ' симв.') : 'НЕТ');
+async function tick() {
+  await tickRow('groups');
+  await tickRow('students');
+}
 tick();
 setInterval(tick, INTERVAL);
