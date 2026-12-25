@@ -237,8 +237,11 @@ function save() {
   try { localStorage.setItem(LS_KEY, JSON.stringify(state)); } catch (e) { toast('Не удалось сохранить данные', 'err'); }
   saveSessionLocal();
   if (window.SupabaseAdapter && window.SupabaseAdapter.enabled()) {
-    scheduleSharedSave();
-    // Студенческие данные досылаем отдельным лёгким каналом (надёжно на телефонах)
+    // Тяжёлое состояние (логотип, материалы, настройки) пишет ТОЛЬКО
+    // преподаватель. Студент его не меняет, а запись 12 КБ на телефоне
+    // длится 20+ секунд и рвётся — она и замедляла обновление страницы.
+    if (isAdmin()) scheduleSharedSave();
+    // Студенческие данные досылаем отдельным лёгким каналом (надёжно и быстро)
     scheduleStudentsSave();
   }
 }
@@ -249,9 +252,13 @@ function scheduleSharedSave() {
   sharedSaveTimer = setTimeout(pushShared, 700);
 }
 
-// Немедленная отправка (для критичных данных: ответы экзамена, оценки)
+// Немедленная отправка (для критичных данных: ответы экзамена, оценки).
+// Тяжёлое состояние (логотип/материалы) пишет ТОЛЬКО преподаватель — студент
+// шлёт лишь лёгкий канал (flushStudents), иначе запись 12 КБ на телефоне
+// длится 20+ секунд и тормозит всю синхронизацию.
 function flushShared() {
   clearTimeout(sharedSaveTimer);
+  if (!isAdmin()) return Promise.resolve();
   return pushShared().catch(() => {});
 }
 
@@ -320,7 +327,14 @@ async function pushShared() {
       snapshot.groups = remoteN.groups || [];
       snapshot.groupsAt = remoteN.groupsAt || 0;
       const merged = A.mergeStates(sharedBase, snapshot, remoteN);
-      await A.writeState(merged);
+      // БЫСТРАЯ ОТСЕЧКА: если изменились ТОЛЬКО данные студентов (оценки,
+      // ответы, сообщения) — они уже ушли лёгким каналом key=students, и
+      // тяжёлую 12-КБ запись state писать не нужно. Это убирает «долгое
+      // обновление» на каждом действии преподавателя.
+      const heavyChanged = stateKey(heavySlice(merged)) !== stateKey(heavySlice(remoteN));
+      if (heavyChanged) {
+        await A.writeState(merged);
+      }
       lastSync = { ts: Date.now(), ok: true, error: '', bytes };
       sharedFailCount = 0;
       if (sharedRetryTimer) { clearTimeout(sharedRetryTimer); sharedRetryTimer = null; }
@@ -355,15 +369,25 @@ async function pushShared() {
 // Периодическая синхронизация: свежие данные преподавателя/студентов
 let sharedPollTimer = null;
 let groupsPollTimer = null;
+let studentsPollTimer = null;
 function startSharedPolling() {
   if (sharedPollTimer) return;
   sharedPollTimer = setInterval(async () => {
     if (document.hidden) return;
     await pullShared();
-    if (window.SupabaseAdapter && window.SupabaseAdapter.readStudents) {
-      pullStudentsLight().catch(() => {});
-    }
   }, 15000);
+  // Свежие ответы студентов важны преподавателю на обоих устройствах, поэтому
+  // лёгкую строку students (небольшую, без логотипа) опрашиваем ЧАСТО — раз в
+  // 4 секунды. Студенту чужие данные не нужны — экономим его трафик.
+  if (!studentsPollTimer) {
+    studentsPollTimer = setInterval(() => {
+      if (document.hidden) return;
+      if (!isAdmin()) return;
+      if (window.SupabaseAdapter && window.SupabaseAdapter.readStudents) {
+        pullStudentsLight().catch(() => {});
+      }
+    }, 4000);
+  }
   // Группы (маленькая строка ~150 байт) опрашиваем часто — раз в 3 секунды.
   // Запасной канал (groups.json через raw.githubusercontent.com) отдаёт
   // обновление за ~2 с, поэтому 3 с достаточно, чтобы студент увидел
@@ -555,6 +579,15 @@ function studentsSlice(src) {
     dictMarks: JSON.parse(JSON.stringify(src.dictMarks || [])),
     prizes: JSON.parse(JSON.stringify(src.prizes || []))
   };
+}
+// «Тяжёлая» часть состояния: всё, КРОМЕ студенческих данных, групп и сессии.
+// По ней решаем, нужно ли писать медленную строку key=state.
+function heavySlice(src) {
+  src = src || {};
+  const out = { ...src };
+  for (const f of STUDENT_FIELDS) delete out[f];
+  delete out.groups; delete out.groupsAt; delete out.session;
+  return out;
 }
 
 // Трёхстороннее слияние студенческих данных: массивы — по id (удаления
@@ -2681,6 +2714,7 @@ function toggleDictMark(cb) {
     toast('Отметка снята', 'ok');
   }
   save();
+  flushStudents();
 }
 function addDictTerm() {
   openModal(`<h3>Новый термин</h3>
@@ -3551,6 +3585,7 @@ function delExamIssue(id) {
     );
   }
   save();
+  flushStudents();
   toast('Билет № ' + rec.ticketNumber + ' удалён', 'ok');
   renderScreen();
 }
@@ -3583,7 +3618,7 @@ function setExamGrade(id, grade) {
   if (!a) return;
   a.grade = grade;
   save();
-  flushShared();
+  flushStudents();   // оценка — это данные студента: лёгкий канал, быстро
   toast(grade === null ? 'Оценка снята' : 'Оценка поставлена: ' + grade, 'ok');
   // обновить модалку, если открыта
   if (document.getElementById('modalBg') && !document.getElementById('modalBg').hidden) {
@@ -3682,13 +3717,20 @@ function studentGroup(userId) {
 function delFeedback(id) {
   state.feedback = (state.feedback || []).filter(m => m.id !== id);
   save();
-  flushShared();
+  flushStudents();   // сообщение — данные студента: лёгкий канал, быстро
   renderScreen();
 }
 function gotoAnalytics() {
   view = 'analytics';
   renderNav();
   renderScreen();
+  // Сразу подтягиваем свежие ответы студентов (лёгкий канал, мгновенно),
+  // а не ждём ближайший опрос через 4 секунды.
+  if (window.SupabaseAdapter && window.SupabaseAdapter.readStudents) {
+    pullStudentsLight().then(() => {
+      if (view === 'analytics') renderScreen();
+    }).catch(() => {});
+  }
 }
 
 function screenAnalytics() {
