@@ -749,9 +749,10 @@ async function pushStudentsLight() {
     const RP = partitionStudents(remote || base);
 
     // 1) Реестр пользователей (строка students = { users }).
+    let rosterNow = LP.users;
     if (stateKey(LP.users) !== stateKey(RP.users)) {
-      const mergedUsers = mergeUsersArr(BP.users, LP.users, RP.users);
-      await A.writeRoster(mergedUsers);
+      rosterNow = mergeUsersArr(BP.users, LP.users, RP.users);
+      await A.writeRoster(rosterNow);
     }
 
     // 2) Слоты. Пишем только изменённые (местная копия отличается от сервера).
@@ -760,9 +761,10 @@ async function pushStudentsLight() {
       const lp = LP.slots[uid] || { results: [], examAttempts: [], examIssued: [], feedback: [], daily: {}, dictMarks: [], prizes: [] };
       const bp = BP.slots[uid] || {};
       const rp = RP.slots[uid] || {};
-      // Студент удалён: его нет ни в реестре, ни с данными — слот можно стереть,
-      // иначе старая строка «воскресла» бы при следующем чтении агрегата.
-      const userGone = !LP.users.some(u => String(u.id) === uid) && !(RP.users || []).some(u => String(u.id) === uid);
+      // Студент удалён: его нет в ИТОГОВОМ реестре (после слияния удалений),
+      // а локальные данные пусты — слот можно стереть, иначе старая строка
+      // «воскресла» бы при следующем чтении агрегата.
+      const userGone = !rosterNow.some(u => String(u.id) === uid);
       const lightEmpty = !(lp.results && lp.results.length) && !(lp.examAttempts && lp.examAttempts.length) && !(lp.examIssued && lp.examIssued.length) && !(lp.feedback && lp.feedback.length) && !(lp.dictMarks && lp.dictMarks.length) && !(lp.prizes && lp.prizes.length) && !(lp.daily && Object.keys(lp.daily).length);
       if (userGone && lightEmpty) {
         if (A.deleteStudentSlot) await A.deleteStudentSlot(uid);
@@ -4461,9 +4463,13 @@ function delUser(id) {
   state.users = state.users.filter(x => x.id !== id);
   state.results = state.results.filter(r => r.userId !== id);
   state.dictMarks = state.dictMarks.filter(m => m.userId !== id);
+  state.examAttempts = state.examAttempts.filter(a => a.userId !== id);
+  state.examIssued = state.examIssued.filter(e => e.userId !== id);
+  state.feedback = state.feedback.filter(f => f.userId !== id);
   state.daily[id] && delete state.daily[id];
   state.prizes = state.prizes.filter(p => p.userId !== id);
   save();
+  flushStudents();   // удалить и слот stu:<id>, чтобы он не воскрес в агрегате
   toast('Студент удалён', 'ok');
   if (view === 'analytics') renderScreen(); else render();
 }
