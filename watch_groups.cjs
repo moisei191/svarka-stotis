@@ -43,12 +43,51 @@ async function supabaseRow(key) {
     host: 'sjubroxjvtvsmtncxand.supabase.co',
     path: '/rest/v1/app_state?key=eq.' + key + '&select=value',
     method: 'GET', timeout: 25000,
-    headers: { apikey: KEY, Authorization: 'Bearer ' + KEY, 'Cache-Control': 'no-cache' }
+    headers: { apikey: KEY, 'Cache-Control': 'no-cache' }
   });
   if (r.error) return null;
   try {
     return JSON.parse(r.body)[0].value;
   } catch (e) { return null; }
+}
+
+// Данные студентов лежат в слотах key='stu:<userId>' (по одному на студента),
+// а строка key='students' хранит только список users (реестр входа). Для
+// резервного students.json собираем их в единый объект, как раньше.
+const STUDENT_FIELDS = ['results', 'examAttempts', 'examIssued', 'feedback', 'daily', 'dictMarks', 'prizes'];
+async function readStudentsAggregate() {
+  // 1) список (реестр) из строки students
+  const rosterRow = await httpReq({
+    host: 'sjubroxjvtvsmtncxand.supabase.co',
+    path: '/rest/v1/app_state?key=eq.students&select=value',
+    method: 'GET', timeout: 25000,
+    headers: { apikey: KEY, 'Cache-Control': 'no-cache' }
+  });
+  let users = [];
+  if (!rosterRow.error) {
+    try { users = (JSON.parse(rosterRow.body)[0].value.users) || []; } catch (e) {}
+  }
+  // 2) слоты всех студентов
+  const agg = { users, results: [], examAttempts: [], examIssued: [], feedback: [], daily: {}, dictMarks: [], prizes: [] };
+  const slotsRes = await httpReq({
+    host: 'sjubroxjvtvsmtncxand.supabase.co',
+    path: '/rest/v1/app_state?key=like.stu:*&select=key,value',
+    method: 'GET', timeout: 25000,
+    headers: { apikey: KEY, 'Cache-Control': 'no-cache' }
+  });
+  if (!slotsRes.error) {
+    try {
+      const rows = JSON.parse(slotsRes.body);
+      for (const row of rows) {
+        const v = row.value || {};
+        for (const f of STUDENT_FIELDS) {
+          if (f === 'daily') { if (v.daily && typeof v.daily === 'object') Object.assign(agg.daily, v.daily); }
+          else if (Array.isArray(v[f])) agg[f] = agg[f].concat(v[f]);
+        }
+      }
+    } catch (e) {}
+  }
+  return agg;
 }
 
 // Подпись (сигнатура) значения строки — по ней понимаем, изменилось ли то,
@@ -123,8 +162,14 @@ async function publish(file, content, label) {
 const lastSigs = {};   // key -> последняя опубликованная сигнатура
 
 async function tickRow(key) {
-  const value = await supabaseRow(key);
-  if (!value) return; // сеть/база недоступны — просто ждём следующий тик
+  let value;
+  if (key === 'students') {
+    value = await readStudentsAggregate();
+    if (!value) return;
+  } else {
+    value = await supabaseRow(key);
+    if (!value) return; // сеть/база недоступны — просто ждём следующий тик
+  }
   const sig = valueSig(key, value);
   if (sig === lastSigs[key]) return; // ничего не поменялось
 

@@ -371,80 +371,124 @@
     } catch (e) { return false; }
   }
 
-  // ---------- лёгкая синхронизация данных студентов ----------
-  // Результаты, ответы на экзамены, выданные билеты, сообщения, ежедневные
-  // задания, оценки словаря и список студентов лежат в ОТДЕЛЬНОЙ маленькой
-  // строке (key='students') — так же, как список групп (key='groups').
-  // Полное состояние (key='state') содержит логотип ~8 КБ и материалы и
-  // пишется на телефоне 20+ секунд (или рвётся) — поэтому ответы студентов
-  // до преподавателя не доходили. Студенческие данные — это несколько
-  // килобайт без картинок, они пишутся «наперегонки» и доходят надёжно.
+  // ---------- лёгкая синхронизация данных студентов (шардинг) ----------
+  // Каждый студент пишет СВОИ данные в отдельную строку ключа stu:<userId>.
+  // Раньше все писали ОДНУ общую строку key='students' целиком: два студента,
+  // ответившие одновременно, «кто последний — тот прав» затирал чужой ответ.
+  // Теперь слоты не пересекаются, и гонка исчезает физически. Общая строка
+  // key='students' хранит только СПИСОК (users) — регистр преподавателя и
+  // студентов, нужный для входа и списка «Анализ студентов».
+  const LIGHT_FIELDS = ['results', 'examAttempts', 'examIssued', 'feedback', 'daily', 'dictMarks', 'prizes'];
+
+  function emptyStudents() {
+    return { users: [], results: [], examAttempts: [], examIssued: [], feedback: [], daily: {}, dictMarks: [], prizes: [] };
+  }
+  function assembleStudents(roster, slotRows) {
+    const users = (roster && Array.isArray(roster)) ? roster : [];
+    const agg = { users, results: [], examAttempts: [], examIssued: [], feedback: [], daily: {}, dictMarks: [], prizes: [] };
+    // Реестр (users) — единственный источник «кто существует». Слот удалённого
+    // студента (если его не успели стереть) не должен воскрешать его записи.
+    const valid = new Set(users.map(u => String(u && u.id)));
+    for (const r of slotRows) {
+      const uid = String((r && r.key) || '').replace(/^stu:/, '');
+      if (!valid.has(uid)) continue;
+      const v = r && r.value ? r.value : {};
+      for (const f of LIGHT_FIELDS) {
+        if (f === 'daily') { if (v.daily && typeof v.daily === 'object') Object.assign(agg.daily, v.daily); }
+        else if (Array.isArray(v[f])) { agg[f] = agg[f].concat(v[f]); }
+      }
+    }
+    return agg;
+  }
   async function readStudents() {
     const c = cfg();
-    if (!c) return null;
-    const url = c.url + '/rest/v1/app_state?key=eq.students&select=value';
-    const opts = { headers: H(c) };
-    // Читаем наперегонки (два одинаковых GET с зазором 1.5 с, таймаут 20 с).
-    // Замер на реальной сети: ответ доходит за ~9–13 с, поэтому 8 с было мало —
-    // чтение обрывалось и запись студентов раз за разом не стартовала.
-    const res = await race(url, [
-      { url, opts, delay: 0 },
-      { url, opts, delay: 1500 }
-    ], 20000);
-    if (!res.ok) throw new Error('Supabase read students: ' + res.status);
-    let rows = [];
-    try { rows = JSON.parse(res.text || '[]'); } catch (e) {}
-    if (!rows.length) return null;   // сервер ответил, но строки students ещё нет
-    return rows[0].value;
-    // ВАЖНО: при обрыве сети race() бросает исключение, и его НЕЛЬЗЯ глотать
-    // и превращать в null. pushStudentsLight() использует readStudents() для
-    // трёхстороннего слияния: если вернуть null вместо ошибки, слияние пойдёт
-    // с «пустой» базой и запись затёрла бы чужих студентов, которых мы не
-    // смогли прочитать. Поэтому здесь null — только честный «200 + нет строк».
+    if (!c) throw new Error('Supabase not configured');
+    const base = c.url + '/rest/v1/app_state';
+    // Список + все слоты — двумя GET параллельно. При обрыве сети request()
+    // бросает; это исключение НЕЛЬЗЯ глотать и превращать в пустоту, иначе
+    // пул студентов покажется пустым и запись могла бы стереть чужие данные.
+    const [rosterRes, slotsRes] = await Promise.all([
+      request(base + '?key=eq.students&select=value', { headers: H(c) }, 2, 15000),
+      request(base + '?key=like.stu:*&select=key,value', { headers: H(c) }, 2, 15000)
+    ]);
+    if (!rosterRes.ok) throw new Error('Supabase read roster: ' + rosterRes.status);
+    if (!slotsRes.ok) throw new Error('Supabase read slots: ' + slotsRes.status);
+    let roster = [];
+    try { const rows = JSON.parse(rosterRes.text || '[]'); roster = (rows[0] && rows[0].value && rows[0].value.users) || []; } catch (e) {}
+    let slotRows = [];
+    try { slotRows = JSON.parse(slotsRes.text || '[]'); } catch (e) {}
+    return assembleStudents(roster, slotRows);
   }
   // Чтение данных студентов для ПОКАЗА (опрос): сначала ПРОБУЕМ Supabase
-  // коротко (~4 с). Если не успел — мгновенно читаем резерв students.json
-  // с GitHub. Телефон преподавателя Supabase часто не достаёт (при этом
-  // GitHub у него работает — на нём держится список групп), поэтому без
-  // резерва телефон видел пустой список. Самый свежий резерв публикуется
-  // GitHub Actions каждые 3 минуты, так что данные успевают подтянуться.
+  // коротко. Если не успел — читаем резерв students.json с GitHub (телефону
+  // нужен запасной путь). Запись идёт строго через Supabase и не зависит
+  // от этого чтения, так что устаревший резерв ничего не стирает.
   async function readStudentsAny() {
     const c = cfg();
     if (c) {
-      const url = c.url + '/rest/v1/app_state?key=eq.students&select=value';
-      const opts = { headers: H(c) };
+      const base = c.url + '/rest/v1/app_state';
       try {
-        // короткий таймаут — не заставляем телефон ждать 20 с
-        const res = await race(url, [
-          { url, opts, delay: 0 },
-          { url, opts, delay: 1200 }
-        ], 4000);
-        if (res.ok) {
-          let rows = [];
-          try { rows = JSON.parse(res.text || '[]'); } catch (e) {}
-          if (rows.length) return rows[0].value;
+        const [rosterRes, slotsRes] = await Promise.all([
+          request(base + '?key=eq.students&select=value', { headers: H(c) }, 1, 4000),
+          request(base + '?key=like.stu:*&select=key,value', { headers: H(c) }, 1, 4000)
+        ]);
+        if (rosterRes.ok && slotsRes.ok) {
+          let roster = [];
+          try { const rows = JSON.parse(rosterRes.text || '[]'); roster = (rows[0] && rows[0].value && rows[0].value.users) || []; } catch (e) {}
+          let slotRows = [];
+          try { slotRows = JSON.parse(slotsRes.text || '[]'); } catch (e) {}
+          return assembleStudents(roster, slotRows);
         }
       } catch (e) { /* supabase не ответил быстро — идём в резерв */ }
     }
     return await readStudentsJson();
   }
-  async function writeStudents(value) {
+  // Запись списка (регистр преподавателя и студентов) в общую строку students.
+  async function writeRoster(users) {
     const c = cfg();
     if (!c) return false;
     try {
       const wurl = c.url + '/rest/v1/app_state?on_conflict=key';
-      const body = JSON.stringify({ key: 'students', value });
+      const body = JSON.stringify({ key: 'students', value: { users: users || [] } });
       const opts = {
         method: 'POST',
         headers: { ...H(c), 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
         body,
         keepalive: false
       };
-      // ОДИН POST. Раньше было «наперегонки» (два одинаковых POST с зазором 2 с):
-      // второй POST прилетал позже и перезаписывал свежую запись другого студента
-      // СВОИМ устаревшим снимком — это и теряло параллельные ответы. Сеть теперь
-      // быстрая (~0.4 с), двойная запись не нужна и вредна.
-      const res = await light(() => request(wurl, opts, 2, 20000), 'w');
+      const res = await request(wurl, opts, 2, 20000);
+      return !!res.ok;
+    } catch (e) { return false; }
+  }
+  // Запись слота одного студента. Каждый слот независим — параллельные ответы
+  // разных студентов не конфликтуют.
+  async function writeStudentSlot(userId, slice) {
+    const c = cfg();
+    if (!c) return false;
+    try {
+      const wurl = c.url + '/rest/v1/app_state?on_conflict=key';
+      const value = { results: [], examAttempts: [], examIssued: [], feedback: [], daily: {}, dictMarks: [], prizes: [] };
+      for (const f of LIGHT_FIELDS) {
+        if (slice && slice[f] !== undefined) value[f] = slice[f];
+      }
+      const body = JSON.stringify({ key: 'stu:' + userId, value });
+      const opts = {
+        method: 'POST',
+        headers: { ...H(c), 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
+        body,
+        keepalive: false
+      };
+      const res = await request(wurl, opts, 2, 20000);
+      return !!res.ok;
+    } catch (e) { return false; }
+  }
+  // Удалить слот студента (при удалении студента преподавателем) — иначе его
+  // старая строка «воскресла» бы при следующем чтении агрегата.
+  async function deleteStudentSlot(userId) {
+    const c = cfg();
+    if (!c) return false;
+    try {
+      const res = await request(c.url + '/rest/v1/app_state?key=eq.stu:' + encodeURIComponent(userId), { headers: H(c), method: 'DELETE' }, 1, 12000);
       return !!res.ok;
     } catch (e) { return false; }
   }
@@ -592,5 +636,5 @@
   // Диагностика сетевого слоя (для отладки синхронизации)
   function debug() { return { busy, queue: queue.length }; }
 
-  window.SupabaseAdapter = { enabled, readState, writeState, readStudents, readStudentsAny, writeStudents, readGroups, readGroupsJsonFresh, writeGroups, groupsDiag, mergeWrite, mergeStates, listAnswers, insertAnswer, debug };
+  window.SupabaseAdapter = { enabled, readState, writeState, readStudents, readStudentsAny, writeRoster, writeStudentSlot, deleteStudentSlot, readGroups, readGroupsJsonFresh, writeGroups, groupsDiag, mergeWrite, mergeStates, listAnswers, insertAnswer, debug };
 })();

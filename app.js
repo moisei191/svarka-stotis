@@ -643,11 +643,11 @@ function mergeStudents(base, local, remote) {
     const bm = new Map(b.map(x => [key(x), x]));
     const lm = new Map(l.map(x => [key(x), x]));
     const out = new Map(r.map(x => [key(x), x]));
-    // Восстанавливаем элементы, которые были в базе и остались локально, но
-    // исчезли из remote: при параллельной записи «последний победил» чужая
-    // порция стёрла наши ответы. Возвращаем их, чтобы одновременные ответы
-    // двух студентов оба сохранялись, а не один затирал другой.
-    for (const [k, v] of bm) if (lm.has(k) && !out.has(k)) out.set(k, v);
+    // Честное трёхстороннее слияние БЕЗ «воскрешения»: элемент, удалённый на
+    // сервере (есть в base и local, нет в remote), НЕ возвращаем — иначе
+    // удалённые преподавателем записи снова «оживали» из устаревшего кэша
+    // телефона. Параллельные добавления теперь защищает шардинг по студенту
+    // (у каждого свой слот), а не это слияние.
     for (const k of bm.keys()) if (!lm.has(k)) out.delete(k);          // локальные удаления
     for (const [k, v] of lm) if (!bm.has(k) || JSON.stringify(bm.get(k)) !== JSON.stringify(v)) out.set(k, v);  // локальные добавления/правки
     return [...out.values()];
@@ -672,43 +672,110 @@ function applyStudentsSlice(slice) {
 }
 
 // Отправить студенческие данные в общую базу (лёгкий быстрый путь).
+// Студенческие данные разложены по слотам: каждый студент пишет СВОЮ строку
+// stu:<userId>, поэтому параллельные ответы разных студентов не конфликтуют.
+// Общая строка key=students хранит только СПИСОК users (реестр входа).
+
+// Разнести сводные студенческие данные по слотам каждого студента.
+// Слот содержит ТОЛЬКО записи этого студента (по полю userId, а daily — по
+// ключу объекта). Список users возвращается отдельно (реестр).
+function partitionStudents(slice) {
+  slice = slice || {};
+  const users = Array.isArray(slice.users) ? JSON.parse(JSON.stringify(slice.users)) : [];
+  const slots = {};
+  const empty = () => ({ results: [], examAttempts: [], examIssued: [], feedback: [], daily: {}, dictMarks: [], prizes: [] });
+  const slot = (uid) => (slots[uid] || (slots[uid] = empty()));
+  (slice.results || []).forEach(r => { if (r && r.userId) slot(r.userId).results.push(r); });
+  (slice.examAttempts || []).forEach(a => { if (a && a.userId) slot(a.userId).examAttempts.push(a); });
+  (slice.examIssued || []).forEach(e => { if (e && e.userId) slot(e.userId).examIssued.push(e); });
+  (slice.feedback || []).forEach(f => { if (f && f.userId) slot(f.userId).feedback.push(f); });
+  (slice.dictMarks || []).forEach(m => { if (m && m.userId) slot(m.userId).dictMarks.push(m); });
+  (slice.prizes || []).forEach(p => { if (p && p.userId) slot(p.userId).prizes.push(p); });
+  const daily = slice.daily || {};
+  for (const uid of Object.keys(daily)) { const s = slot(uid); s.daily = s.daily || {}; s.daily[uid] = daily[uid]; }
+  return { users, slots };
+}
+
+// Трёхстороннее слияние ОДНОГО слота студента (только лёгкие поля, без users).
+function mergeLight(base, local, remote) {
+  base = base || {}; local = local || {}; remote = remote || {};
+  const key = (x) => (x && typeof x === 'object' && x.id !== undefined) ? String(x.id) : JSON.stringify(x);
+  const arr = (b, l, r) => {
+    b = b || []; l = l || []; r = r || [];
+    const bm = new Map(b.map(x => [key(x), x]));
+    const lm = new Map(l.map(x => [key(x), x]));
+    const out = new Map(r.map(x => [key(x), x]));
+    for (const k of bm.keys()) if (!lm.has(k)) out.delete(k);
+    for (const [k, v] of lm) if (!bm.has(k) || JSON.stringify(bm.get(k)) !== JSON.stringify(v)) out.set(k, v);
+    return [...out.values()];
+  };
+  const obj = (b, l, r) => {
+    b = b || {}; l = l || {}; r = r || {};
+    const out = { ...r };
+    for (const k of Object.keys(b)) if (!(k in l)) delete out[k];
+    for (const k of Object.keys(l)) if (!(k in b) || JSON.stringify(b[k]) !== JSON.stringify(l[k])) out[k] = l[k];
+    return out;
+  };
+  const out = {};
+  for (const f of LIGHT_ONLY_FIELDS) out[f] = (f === 'daily') ? obj(base[f], local[f], remote[f]) : arr(base[f], local[f], remote[f]);
+  return out;
+}
+
+// Слияние списка пользователей (реестра) по id — с честными удалениями.
+function mergeUsersArr(b, l, r) {
+  b = b || []; l = l || []; r = r || [];
+  const key = (x) => (x && x.id !== undefined) ? String(x.id) : JSON.stringify(x);
+  const bm = new Map(b.map(x => [key(x), x]));
+  const lm = new Map(l.map(x => [key(x), x]));
+  const out = new Map(r.map(x => [key(x), x]));
+  for (const kk of bm.keys()) if (!lm.has(kk)) out.delete(kk);
+  for (const [kk, v] of lm) if (!bm.has(kk) || JSON.stringify(bm.get(kk)) !== JSON.stringify(v)) out.set(kk, v);
+  return [...out.values()];
+}
+
 async function pushStudentsLight() {
   const A = window.SupabaseAdapter;
-  if (!A || !A.enabled() || !A.readStudents || !A.writeStudents) return;
+  if (!A || !A.enabled() || !A.readStudents || !A.writeStudentSlot || !A.writeRoster) return;
   if (studentsSaving) { studentsDirty = true; return; }
   studentsSaving = true;
   try {
-    // До 6 раундов. Каждый раунд: читаем сервер, трёхсторонне сливаем, пишем,
-    // затем ПЕРЕЧИТЫВАЕМ сервер и проверяем сходимость. Если за время записи
-    // кто-то ещё успел записать свою порцию (её не было в нашем remote), наша
-    // запись могла затёрть чужой ответ. Перечитывая и досливая, мы догоняем
-    // других — так два студента, ответившие одновременно, оба сохраняются.
-    let base = studentsBase || {};
-    for (let round = 0; round < 6; round++) {
-      studentsDirty = false;
-      const local = studentsSlice(state);
-      let remote;
-      try { remote = await A.readStudents(); }
-      catch (e) { remote = null; }
-      const merged = mergeStudents(base, local, remote || base);
-      const ok = await A.writeStudents(merged);
-      if (!ok) throw new Error('students write failed');
-      base = merged;
-      rememberStudentsBase(merged);
-      studentsFailCount = 0;
-      if (studentsRetryTimer) { clearTimeout(studentsRetryTimer); studentsRetryTimer = null; }
-      // Проверка сходимости: перечитываем сервер. Если слияние нашего local
-      // со свежим сервером даёт то же, что мы уже записали — всё сошлось.
-      let verify = null;
-      try { verify = await A.readStudents(); } catch (e) { verify = null; }
-      if (!verify) break;
-      const again = mergeStudents(base, local, verify);
-      if (stateKey(again) === stateKey(merged)) break;
-      // Иначе за время нашей записи сервер получил чужую порцию. Не выходим:
-      // следующий раунд перечитает сервер и досольёт недостающее (функция
-      // mergeStudents возвращает элементы, потерянные при параллельной записи).
-      // Огранич. 6 раундов не даёт зациклиться при непрерывном потоке ответов.
+    const local = studentsSlice(state);
+    const base = studentsBase || {};
+    // Свежий сервер (реестр + все слоты) — чтобы не затереть параллельные правки.
+    let remote = null;
+    try { remote = await A.readStudents(); } catch (e) { remote = base; }
+    const LP = partitionStudents(local);
+    const BP = partitionStudents(base);
+    const RP = partitionStudents(remote || base);
+
+    // 1) Реестр пользователей (строка students = { users }).
+    if (stateKey(LP.users) !== stateKey(RP.users)) {
+      const mergedUsers = mergeUsersArr(BP.users, LP.users, RP.users);
+      await A.writeRoster(mergedUsers);
     }
+
+    // 2) Слоты. Пишем только изменённые (местная копия отличается от сервера).
+    const ids = new Set([...Object.keys(LP.slots), ...Object.keys(RP.slots), ...Object.keys(BP.slots)]);
+    for (const uid of ids) {
+      const lp = LP.slots[uid] || { results: [], examAttempts: [], examIssued: [], feedback: [], daily: {}, dictMarks: [], prizes: [] };
+      const bp = BP.slots[uid] || {};
+      const rp = RP.slots[uid] || {};
+      // Студент удалён: его нет ни в реестре, ни с данными — слот можно стереть,
+      // иначе старая строка «воскресла» бы при следующем чтении агрегата.
+      const userGone = !LP.users.some(u => String(u.id) === uid) && !(RP.users || []).some(u => String(u.id) === uid);
+      const lightEmpty = !(lp.results && lp.results.length) && !(lp.examAttempts && lp.examAttempts.length) && !(lp.examIssued && lp.examIssued.length) && !(lp.feedback && lp.feedback.length) && !(lp.dictMarks && lp.dictMarks.length) && !(lp.prizes && lp.prizes.length) && !(lp.daily && Object.keys(lp.daily).length);
+      if (userGone && lightEmpty) {
+        if (A.deleteStudentSlot) await A.deleteStudentSlot(uid);
+        continue;
+      }
+      if (stateKey(lp) === stateKey(rp)) continue; // слот не менялся
+      const merged = mergeLight(bp, lp, rp);
+      await A.writeStudentSlot(uid, merged);
+    }
+    rememberStudentsBase(local);
+    studentsFailCount = 0;
+    if (studentsRetryTimer) { clearTimeout(studentsRetryTimer); studentsRetryTimer = null; }
+    if (studentsDirty) { studentsDirty = false; setTimeout(() => { pushStudentsLight(); }, 300); }
   } catch (e) {
     // Сеть рваная: обрыв не должен терять данные — повторяем с нарастающей
     // паузой (до 6 попыток), как и у тяжёлого канала.
