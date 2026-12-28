@@ -819,6 +819,17 @@ async function pullStudentsLight() {
     if (!remote) return;
     const local = studentsSlice(state);
     const merged = mergeStudents(studentsBase || {}, local, remote);
+    // Для ПРЕПОДАВАТЕЛЯ список студентов (users) — реестр из общей базы. Другой
+    // пользователь (преподаватель на другом устройстве) мог удалить студента,
+    // а устаревший локальный кеш телефона всё ещё его держит; трёхстороннее
+    // слияние вернуло бы такого «призрака». Реестр — источник истины: берём его,
+    // а локально сохраняем только администратора (чтобы не потерять доступ).
+    if (isAdmin() && Array.isArray(remote.users) && remote.users.length) {
+      const rUsers = JSON.parse(JSON.stringify(remote.users));
+      const admins = (local.users || []).filter(u => u && u.role === 'admin');
+      for (const a of admins) if (!rUsers.some(u => u && u.id === a.id)) rUsers.push(JSON.parse(JSON.stringify(a)));
+      merged.users = rUsers;
+    }
     rememberStudentsBase(remote);
     const before = stateKey(studentsSlice(state));
     applyStudentsSlice(merged);
