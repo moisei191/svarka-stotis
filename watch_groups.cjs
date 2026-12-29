@@ -56,19 +56,32 @@ async function supabaseRow(key) {
 // резервного students.json собираем их в единый объект, как раньше.
 const STUDENT_FIELDS = ['results', 'examAttempts', 'examIssued', 'feedback', 'daily', 'dictMarks', 'prizes'];
 async function readStudentsAggregate() {
-  // 1) список (реестр) из строки students
-  const rosterRow = await httpReq({
+  // 1) строка students: реестр users + ВОЗМОЖНЫЕ старые light-поля (их пишут
+  // клиенты старых версий до шардинга). Читаем целиком, как сам адаптер.
+  const rowRes = await httpReq({
     host: 'sjubroxjvtvsmtncxand.supabase.co',
     path: '/rest/v1/app_state?key=eq.students&select=value',
     method: 'GET', timeout: 25000,
     headers: { apikey: KEY, 'Cache-Control': 'no-cache' }
   });
-  let users = [];
-  if (!rosterRow.error) {
-    try { users = (JSON.parse(rosterRow.body)[0].value.users) || []; } catch (e) {}
+  let legacy = {};
+  if (!rowRes.error) {
+    try { legacy = JSON.parse(rowRes.body)[0].value || {}; } catch (e) {}
+  }
+  const users = Array.isArray(legacy.users) ? legacy.users : [];
+  const valid = new Set(users.map(u => String(u && u.id)));
+  // стартуем со старых light-полей (только для существующих в реестре)
+  const agg = { users, results: [], examAttempts: [], examIssued: [], feedback: [], daily: {}, dictMarks: [], prizes: [] };
+  for (const f of STUDENT_FIELDS) {
+    if (f === 'daily') {
+      if (legacy.daily && typeof legacy.daily === 'object') {
+        for (const uid of Object.keys(legacy.daily)) { if (valid.has(uid)) agg.daily[uid] = legacy.daily[uid]; }
+      }
+    } else if (Array.isArray(legacy[f])) {
+      agg[f] = agg[f].concat(legacy[f].filter(x => x && valid.has(String(x.userId))));
+    }
   }
   // 2) слоты всех студентов
-  const agg = { users, results: [], examAttempts: [], examIssued: [], feedback: [], daily: {}, dictMarks: [], prizes: [] };
   const slotsRes = await httpReq({
     host: 'sjubroxjvtvsmtncxand.supabase.co',
     path: '/rest/v1/app_state?key=like.stu:*&select=key,value',
@@ -79,6 +92,8 @@ async function readStudentsAggregate() {
     try {
       const rows = JSON.parse(slotsRes.body);
       for (const row of rows) {
+        const uid = String(row.key || '').replace(/^stu:/, '');
+        if (!valid.has(uid)) continue;
         const v = row.value || {};
         for (const f of STUDENT_FIELDS) {
           if (f === 'daily') { if (v.daily && typeof v.daily === 'object') Object.assign(agg.daily, v.daily); }
@@ -87,6 +102,13 @@ async function readStudentsAggregate() {
       }
     } catch (e) {}
   }
+  // дедупликация по id
+  const dedup = (arr) => {
+    const seen = new Set(); const out = [];
+    for (const x of arr) { const k = (x && x.id !== undefined) ? 'id:' + x.id : JSON.stringify(x); if (seen.has(k)) continue; seen.add(k); out.push(x); }
+    return out;
+  };
+  for (const f of STUDENT_FIELDS) if (f !== 'daily') agg[f] = dedup(agg[f]);
   return agg;
 }
 

@@ -383,41 +383,64 @@
   function emptyStudents() {
     return { users: [], results: [], examAttempts: [], examIssued: [], feedback: [], daily: {}, dictMarks: [], prizes: [] };
   }
-  function assembleStudents(roster, slotRows) {
-    const users = (roster && Array.isArray(roster)) ? roster : [];
-    const agg = { users, results: [], examAttempts: [], examIssued: [], feedback: [], daily: {}, dictMarks: [], prizes: [] };
-    // Реестр (users) — единственный источник «кто существует». Слот удалённого
-    // студента (если его не успели стереть) не должен воскрешать его записи.
+  function dedupArr(arr) {
+    const key = (x) => (x && x.id !== undefined) ? 'id:' + x.id : JSON.stringify(x);
+    const seen = new Set(); const out = [];
+    for (const x of arr) { const k = key(x); if (seen.has(k)) continue; seen.add(k); out.push(x); }
+    return out;
+  }
+  // legacy — строка key='students' (может хранить И users, И старые light-поля,
+  // которые писали старые версии до шардинга). slotRows — слоты stu:<userId>.
+  // Объединяем и дедуплицируем, чтобы совместимость не теряла ни старые, ни
+  // новые данные и не давала дублей при переходе версий.
+  function assembleStudents(legacy, slotRows) {
+    legacy = legacy || {};
+    const users = Array.isArray(legacy.users) ? legacy.users : [];
     const valid = new Set(users.map(u => String(u && u.id)));
+    const agg = { users, results: [], examAttempts: [], examIssued: [], feedback: [], daily: {}, dictMarks: [], prizes: [] };
+    // сначала старые light-поля прямо в строке students (от клиентов до v42),
+    // но только для существующих в реестре студентов — иначе удалённый студент
+    // «воскрес» бы из устаревшей строки.
+    for (const f of LIGHT_FIELDS) {
+      if (f === 'daily') {
+        if (legacy.daily && typeof legacy.daily === 'object') {
+          for (const uid of Object.keys(legacy.daily)) { if (valid.has(uid)) agg.daily[uid] = legacy.daily[uid]; }
+        }
+      } else if (Array.isArray(legacy[f])) {
+        agg[f] = agg[f].concat(legacy[f].filter(x => x && valid.has(String(x.userId))));
+      }
+    }
+    // затем слоты (от клиентов v43+)
     for (const r of slotRows) {
       const uid = String((r && r.key) || '').replace(/^stu:/, '');
       if (!valid.has(uid)) continue;
       const v = r && r.value ? r.value : {};
       for (const f of LIGHT_FIELDS) {
         if (f === 'daily') { if (v.daily && typeof v.daily === 'object') Object.assign(agg.daily, v.daily); }
-        else if (Array.isArray(v[f])) { agg[f] = agg[f].concat(v[f]); }
+        else if (Array.isArray(v[f])) agg[f] = agg[f].concat(v[f]);
       }
     }
+    for (const f of LIGHT_FIELDS) if (f !== 'daily') agg[f] = dedupArr(agg[f]);
     return agg;
   }
   async function readStudents() {
     const c = cfg();
     if (!c) throw new Error('Supabase not configured');
     const base = c.url + '/rest/v1/app_state';
-    // Список + все слоты — двумя GET параллельно. При обрыве сети request()
-    // бросает; это исключение НЕЛЬЗЯ глотать и превращать в пустоту, иначе
-    // пул студентов покажется пустым и запись могла бы стереть чужие данные.
-    const [rosterRes, slotsRes] = await Promise.all([
+    // Список (реестр + возможные старые light-поля) и все слоты — параллельно.
+    // При обрыве сети request() бросает; НЕ глушим — иначе запись могла бы
+    // пойти по «пустой» базе и стереть чужие данные.
+    const [rowRes, slotsRes] = await Promise.all([
       request(base + '?key=eq.students&select=value', { headers: H(c) }, 2, 15000),
       request(base + '?key=like.stu:*&select=key,value', { headers: H(c) }, 2, 15000)
     ]);
-    if (!rosterRes.ok) throw new Error('Supabase read roster: ' + rosterRes.status);
+    if (!rowRes.ok) throw new Error('Supabase read roster: ' + rowRes.status);
     if (!slotsRes.ok) throw new Error('Supabase read slots: ' + slotsRes.status);
-    let roster = [];
-    try { const rows = JSON.parse(rosterRes.text || '[]'); roster = (rows[0] && rows[0].value && rows[0].value.users) || []; } catch (e) {}
+    let legacy = {};
+    try { const rows = JSON.parse(rowRes.text || '[]'); legacy = (rows[0] && rows[0].value) || {}; } catch (e) {}
     let slotRows = [];
     try { slotRows = JSON.parse(slotsRes.text || '[]'); } catch (e) {}
-    return assembleStudents(roster, slotRows);
+    return assembleStudents(legacy, slotRows);
   }
   // Чтение данных студентов для ПОКАЗА (опрос): сначала ПРОБУЕМ Supabase
   // коротко. Если не успел — читаем резерв students.json с GitHub (телефону
@@ -428,16 +451,16 @@
     if (c) {
       const base = c.url + '/rest/v1/app_state';
       try {
-        const [rosterRes, slotsRes] = await Promise.all([
+        const [rowRes, slotsRes] = await Promise.all([
           request(base + '?key=eq.students&select=value', { headers: H(c) }, 1, 4000),
           request(base + '?key=like.stu:*&select=key,value', { headers: H(c) }, 1, 4000)
         ]);
-        if (rosterRes.ok && slotsRes.ok) {
-          let roster = [];
-          try { const rows = JSON.parse(rosterRes.text || '[]'); roster = (rows[0] && rows[0].value && rows[0].value.users) || []; } catch (e) {}
+        if (rowRes.ok && slotsRes.ok) {
+          let legacy = {};
+          try { const rows = JSON.parse(rowRes.text || '[]'); legacy = (rows[0] && rows[0].value) || {}; } catch (e) {}
           let slotRows = [];
           try { slotRows = JSON.parse(slotsRes.text || '[]'); } catch (e) {}
-          return assembleStudents(roster, slotRows);
+          return assembleStudents(legacy, slotRows);
         }
       } catch (e) { /* supabase не ответил быстро — идём в резерв */ }
     }
@@ -449,7 +472,18 @@
     if (!c) return false;
     try {
       const wurl = c.url + '/rest/v1/app_state?on_conflict=key';
-      const body = JSON.stringify({ key: 'students', value: { users: users || [] } });
+      // ВАЖНО: НЕ пишем только { users }. Upsert (resolution=merge-duplicates)
+      // ЗАМЕНЯЕТ значение строки целиком, а не сливает ключи — если записать
+      // { users }, то старые ответы (feedback/results), которые ещё пишут в эту
+      // строку СТАРЫЕ версии приложения (до шардинга), будут стёрты. Поэтому:
+      // читаем текущую строку, меняем в ней только users, остальное сохраняем.
+      let current = {};
+      try {
+        const rr = await request(c.url + '/rest/v1/app_state?key=eq.students&select=value', { headers: H(c) }, 1, 6000);
+        if (rr.ok) { const rows = JSON.parse(rr.text || '[]'); current = (rows[0] && rows[0].value) || {}; }
+      } catch (e) {}
+      const value = { ...current, users: users || [] };
+      const body = JSON.stringify({ key: 'students', value });
       const opts = {
         method: 'POST',
         headers: { ...H(c), 'Content-Type': 'application/json', Prefer: 'resolution=merge-duplicates,return=minimal' },
@@ -490,6 +524,35 @@
     try {
       const res = await request(c.url + '/rest/v1/app_state?key=eq.stu:' + encodeURIComponent(userId), { headers: H(c), method: 'DELETE' }, 1, 12000);
       return !!res.ok;
+    } catch (e) { return false; }
+  }
+  // СОВМЕСТИМОСТЬ со старыми app.js (до шардинга): они вызывали writeStudents(весь
+  // агрегат) и ждали, что он запишет всё в строку students. Раскладываем агрегат
+  // по слотам и реестру — старые клиенты прозрачно переходят на новую схему,
+  // и их ответы доезжают без потери (и без гонки). Список users пишем в реестр
+  // с сохранением старых полей (writeRoster уже читает текущую строку).
+  async function writeStudents(value) {
+    const c = cfg();
+    if (!c) return false;
+    try {
+      value = value || {};
+      const users = Array.isArray(value.users) ? value.users : [];
+      const slots = {};
+      const slot = (uid) => (slots[uid] || (slots[uid] = { results: [], examAttempts: [], examIssued: [], feedback: [], daily: {}, dictMarks: [], prizes: [] }));
+      for (const f of LIGHT_FIELDS) {
+        if (f === 'daily') {
+          const d = value.daily || {};
+          for (const uid of Object.keys(d)) slot(uid).daily[uid] = d[uid];
+        } else if (Array.isArray(value[f])) {
+          for (const rec of value[f]) { if (rec && rec.userId) slot(rec.userId)[f].push(rec); }
+        }
+      }
+      // реестр (сохраняет legacy-поля в строке students)
+      await writeRoster(users);
+      // слоты
+      let ok = true;
+      for (const uid of Object.keys(slots)) ok = (await writeStudentSlot(uid, slots[uid])) && ok;
+      return ok;
     } catch (e) { return false; }
   }
 
@@ -636,5 +699,5 @@
   // Диагностика сетевого слоя (для отладки синхронизации)
   function debug() { return { busy, queue: queue.length }; }
 
-  window.SupabaseAdapter = { enabled, readState, writeState, readStudents, readStudentsAny, writeRoster, writeStudentSlot, deleteStudentSlot, readGroups, readGroupsJsonFresh, writeGroups, groupsDiag, mergeWrite, mergeStates, listAnswers, insertAnswer, debug };
+  window.SupabaseAdapter = { enabled, readState, writeState, readStudents, readStudentsAny, writeStudents, writeRoster, writeStudentSlot, deleteStudentSlot, readGroups, readGroupsJsonFresh, writeGroups, groupsDiag, mergeWrite, mergeStates, listAnswers, insertAnswer, debug };
 })();
