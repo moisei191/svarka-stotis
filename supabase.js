@@ -451,9 +451,15 @@
     if (c) {
       const base = c.url + '/rest/v1/app_state';
       try {
+        // Телефону преподавателя нужно ЧИТАТЬ свежие данные. Раньше таймаут был
+        // 4 с и 1 попытка — на слабой сети телефон не успевал и падал в резерв
+        // students.json (а мост, публикующий этот резерв, мог быть не запущен,
+        // из-за чего телефон видел пустоту). Теперь даём 10 с и 2 попытки: на
+        // v40+ телефон достаёт Supabase за ~0,4 с, так что этого хватит почти
+        // всегда, и телефон читает саму базу, а не устаревший резерв.
         const [rowRes, slotsRes] = await Promise.all([
-          request(base + '?key=eq.students&select=value', { headers: H(c) }, 1, 4000),
-          request(base + '?key=like.stu:*&select=key,value', { headers: H(c) }, 1, 4000)
+          request(base + '?key=eq.students&select=value', { headers: H(c) }, 2, 10000),
+          request(base + '?key=like.stu:*&select=key,value', { headers: H(c) }, 2, 10000)
         ]);
         if (rowRes.ok && slotsRes.ok) {
           let legacy = {};
