@@ -418,7 +418,12 @@
         if (f === 'daily') { if (v.daily && typeof v.daily === 'object') Object.assign(agg.daily, v.daily); }
         else if (Array.isArray(v[f])) agg[f] = agg[f].concat(v[f]);
       }
-      if (!usersById.has(uid)) {
+      // Профиль из слота — первоисточник имени/группы. Если его нет (слот от
+      // старой версии), восстанавливаем из первой записи с данными.
+      if (v.profile && v.profile.name) {
+        const p = v.profile;
+        usersById.set(uid, { id: uid, name: p.name, role: 'student', group: p.group || '' });
+      } else if (!usersById.has(uid)) {
         let name = 'Студент', group = '';
         const probe = (v.feedback || [])[0] || (v.results || [])[0] || (v.examAttempts || [])[0] || (v.examIssued || [])[0] || (v.dictMarks || [])[0] || (v.prizes || [])[0];
         if (probe) { if (probe.studentName) name = probe.studentName; if (probe.group) group = probe.group; }
@@ -507,7 +512,9 @@
     } catch (e) { return false; }
   }
   // Запись слота одного студента. Каждый слот независим — параллельные ответы
-  // разных студентов не конфликтуют.
+  // разных студентов не конфликтуют. Слот САМОДОСТАТОЧЕН: помимо данных он хранит
+  // profile { id, name, group, role } — имя/группа берутся отсюда, а не из общего
+  // реестра, поэтому студента нельзя потерять, даже если реестр перезаписали.
   async function writeStudentSlot(userId, slice) {
     const c = cfg();
     if (!c) return false;
@@ -517,6 +524,7 @@
       for (const f of LIGHT_FIELDS) {
         if (slice && slice[f] !== undefined) value[f] = slice[f];
       }
+      if (slice && slice.profile) value.profile = slice.profile;
       const body = JSON.stringify({ key: 'stu:' + userId, value });
       const opts = {
         method: 'POST',

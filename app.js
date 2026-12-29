@@ -693,6 +693,14 @@ function partitionStudents(slice) {
   (slice.prizes || []).forEach(p => { if (p && p.userId) slot(p.userId).prizes.push(p); });
   const daily = slice.daily || {};
   for (const uid of Object.keys(daily)) { const s = slot(uid); s.daily = s.daily || {}; s.daily[uid] = daily[uid]; }
+  // Профиль студента (имя/группа) вкладываем в слот — слот становится
+  // самодостаточным, и преподаватель видит ФИО, даже если реестр перезаписан.
+  for (const u of users) {
+    if (u && u.role === 'student' && u.id !== undefined) {
+      const s = slot(String(u.id));
+      s.profile = { id: u.id, name: u.name, group: u.group || '' };
+    }
+  }
   return { users, slots };
 }
 
@@ -761,17 +769,13 @@ async function pushStudentsLight() {
       const lp = LP.slots[uid] || { results: [], examAttempts: [], examIssued: [], feedback: [], daily: {}, dictMarks: [], prizes: [] };
       const bp = BP.slots[uid] || {};
       const rp = RP.slots[uid] || {};
-      // Студент удалён: его нет в ИТОГОВОМ реестре (после слияния удалений),
-      // а локальные данные пусты — слот можно стереть, иначе старая строка
-      // «воскресла» бы при следующем чтении агрегата.
-      const userGone = !rosterNow.some(u => String(u.id) === uid);
-      const lightEmpty = !(lp.results && lp.results.length) && !(lp.examAttempts && lp.examAttempts.length) && !(lp.examIssued && lp.examIssued.length) && !(lp.feedback && lp.feedback.length) && !(lp.dictMarks && lp.dictMarks.length) && !(lp.prizes && lp.prizes.length) && !(lp.daily && Object.keys(lp.daily).length);
-      if (userGone && lightEmpty) {
-        if (A.deleteStudentSlot) await A.deleteStudentSlot(uid);
-        continue;
-      }
+      // НЕ удаляем слот, если студента нет в текущем реестре: реестр могли
+      // перезаписать (старая версия / другой клиент), но данные студента в слоте
+      // ценны и должны сохраниться. Удаление делает только delUser() точечно.
       if (stateKey(lp) === stateKey(rp)) continue; // слот не менялся
       const merged = mergeLight(bp, lp, rp);
+      // добиваем профиль в слот, чтобы сохранить имя/группу студента
+      if (lp.profile && lp.profile.name) merged.profile = lp.profile;
       await A.writeStudentSlot(uid, merged);
     }
     rememberStudentsBase(local);
@@ -4480,7 +4484,12 @@ function delUser(id) {
   state.daily[id] && delete state.daily[id];
   state.prizes = state.prizes.filter(p => p.userId !== id);
   save();
-  flushStudents();   // удалить и слот stu:<id>, чтобы он не воскрес в агрегате
+  // точечно удаляем слот студента (его данные больше не нужны и не должны
+  // воскреснуть при следующем чтении агрегата), затем досылаем реестр.
+  if (window.SupabaseAdapter && window.SupabaseAdapter.deleteStudentSlot) {
+    window.SupabaseAdapter.deleteStudentSlot(id).catch(() => {});
+  }
+  flushStudents();
   toast('Студент удалён', 'ok');
   if (view === 'analytics') renderScreen(); else render();
 }
