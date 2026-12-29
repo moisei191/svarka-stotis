@@ -1,0 +1,26 @@
+name: Синхронизация резерва из Supabase
+
+# Публикует students.json и groups.json в репозиторий прямо из Supabase.
+# Это облачная «страховка»: работает даже когда компьютер преподавателя
+# выключен — телефон преподавателя всегда читает свежий резерв с GitHub.
+on:
+  schedule:
+    # каждые 5 минут (UTC)
+    - cron: '*/5 * * * *'
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Обновить резерв из Supabase и показать результат
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: node watch_groups.cjs --once
