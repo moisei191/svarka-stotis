@@ -395,31 +395,37 @@
   // новые данные и не давала дублей при переходе версий.
   function assembleStudents(legacy, slotRows) {
     legacy = legacy || {};
-    const users = Array.isArray(legacy.users) ? legacy.users : [];
-    const valid = new Set(users.map(u => String(u && u.id)));
-    const agg = { users, results: [], examAttempts: [], examIssued: [], feedback: [], daily: {}, dictMarks: [], prizes: [] };
-    // сначала старые light-поля прямо в строке students (от клиентов до v42),
-    // но только для существующих в реестре студентов — иначе удалённый студент
-    // «воскрес» бы из устаревшей строки.
-    for (const f of LIGHT_FIELDS) {
-      if (f === 'daily') {
-        if (legacy.daily && typeof legacy.daily === 'object') {
-          for (const uid of Object.keys(legacy.daily)) { if (valid.has(uid)) agg.daily[uid] = legacy.daily[uid]; }
-        }
-      } else if (Array.isArray(legacy[f])) {
-        agg[f] = agg[f].concat(legacy[f].filter(x => x && valid.has(String(x.userId))));
-      }
+    const usersById = new Map();
+    for (const u of (Array.isArray(legacy.users) ? legacy.users : [])) {
+      if (u && u.id !== undefined) usersById.set(String(u.id), u);
     }
-    // затем слоты (от клиентов v43+)
+    const agg = { users: [], results: [], examAttempts: [], examIssued: [], feedback: [], daily: {}, dictMarks: [], prizes: [] };
+    // Старые light-поля прямо в строке students (клиенты до v42) — обратная
+    // совместимость, чтобы не терять их на переходе версии.
+    for (const f of LIGHT_FIELDS) {
+      if (f === 'daily') { if (legacy.daily && typeof legacy.daily === 'object') Object.assign(agg.daily, legacy.daily); }
+      else if (Array.isArray(legacy[f])) agg[f] = agg[f].concat(legacy[f]);
+    }
+    // Слоты — ИСТОЧНИК ИСТИНЫ по студенту: данные И его существование. Если
+    // слот есть, а студента нет в реестре (например, реестр перезаписала старая
+    // версия) — восстанавливаем студента из его данных (имя/группа есть в его
+    // записях). Иначе данные студента были бы СКРЫТЫ, хотя он реально ответил.
     for (const r of slotRows) {
       const uid = String((r && r.key) || '').replace(/^stu:/, '');
-      if (!valid.has(uid)) continue;
+      if (!uid) continue;
       const v = r && r.value ? r.value : {};
       for (const f of LIGHT_FIELDS) {
         if (f === 'daily') { if (v.daily && typeof v.daily === 'object') Object.assign(agg.daily, v.daily); }
         else if (Array.isArray(v[f])) agg[f] = agg[f].concat(v[f]);
       }
+      if (!usersById.has(uid)) {
+        let name = 'Студент', group = '';
+        const probe = (v.feedback || [])[0] || (v.results || [])[0] || (v.examAttempts || [])[0] || (v.examIssued || [])[0] || (v.dictMarks || [])[0] || (v.prizes || [])[0];
+        if (probe) { if (probe.studentName) name = probe.studentName; if (probe.group) group = probe.group; }
+        usersById.set(uid, { id: uid, name, role: 'student', group });
+      }
     }
+    agg.users = [...usersById.values()];
     for (const f of LIGHT_FIELDS) if (f !== 'daily') agg[f] = dedupArr(agg[f]);
     return agg;
   }
