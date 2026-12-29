@@ -21,6 +21,9 @@ try {
   const m = cfg.match(/https:\/\/moisei191:([^@]+)@/);
   if (m) TOKEN = m[1];
 } catch (e) {}
+// В GitHub Actions токена в .git/config нет — берём предоставленный раннером
+// GITHUB_TOKEN (у него есть права на запись в свой же репозиторий).
+if (!TOKEN && process.env.GITHUB_TOKEN) TOKEN = process.env.GITHUB_TOKEN;
 
 function log(...a) { console.log(new Date().toISOString(), ...a); }
 
@@ -214,6 +217,7 @@ async function tickRow(key) {
 
 log('watcher запущен. токен:', TOKEN ? ('есть, ' + TOKEN.length + ' симв.') : 'НЕТ');
 let tickBusy = false;
+let lastTickAt = Date.now();
 async function tick() {
   // Не наслаиваем тики: публикация groups+students (GET sha + PUT) на медленной
   // сети занимает 2–4 с, а интервал 2 с — из-за этого раньше два тика шли
@@ -223,9 +227,26 @@ async function tick() {
   try {
     await tickRow('groups');
     await tickRow('students');
+    lastTickAt = Date.now();
   } finally {
     tickBusy = false;
   }
 }
-tick();
-setInterval(tick, INTERVAL);
+if (process.argv.includes('--once')) {
+  // Однократный прогон для GitHub Actions: обновляет резерв students.json и
+  // groups.json даже когда компьютер преподавателя ВЫКЛЮЧЕН. Выходим с кодом 0
+  // при любом исходе сети, чтобы workflow не помечался «упавшим» из-за сбоя.
+  tick().then(() => { log('однократный прогон завершён'); process.exit(0); });
+} else {
+  tick();
+  setInterval(() => {
+    // Сторож: если цикл «завис» (последний успешный прогон был более 120 с
+    // назад — это дольше худшего таймаута двух запросов), выходим с ошибкой.
+    // run.cmd перезапустит процесс, и мост восстановится сам.
+    if (Date.now() - lastTickAt > 120000) {
+      log('сторож: цикл завис более 120 с, завершаю процесс для перезапуска');
+      process.exit(1);
+    }
+    tick();
+  }, INTERVAL);
+}
